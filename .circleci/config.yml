@@ -1,0 +1,16 @@
+version: 2.1
+
+jobs:
+  validate:
+    docker:
+      - image: cimg/python:3.12
+    steps:
+      - checkout
+      - run:
+          name: Validate skills, agents, and install script
+          command: ./scripts/ci.sh
+
+workflows:
+  ci:
+    jobs:
+      - validate
