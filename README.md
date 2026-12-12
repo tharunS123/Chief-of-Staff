@@ -1,58 +1,143 @@
-# My skills and agents
+# Chief of Staff for Claude Code
 
-This is where I keep the skills and subagents I write myself.
+A Claude Code skill and community roster of specialist subagents. Start a job with `/chief-of-staff` and let one orchestrator clarify requirements up front, break work into a dependency-ordered plan, delegate tasks with structured briefs, verify deliverables against checkable criteria, and report back—without doing the implementation itself.
 
-- Skills: `~/.claude/my-skills/<name>/SKILL.md`
-- Agents: `~/.claude/my-skills/agents/<name>.md`
-
-Claude only looks for skills in `~/.claude/skills/` and for agents in `~/.claude/agents/`, so each one here is linked into those folders.
-
-## Comman Prompt
-
-### Use this prompt, and have claude do all the work. 
-
-```text
-Add this repo to my claude/skills, and finish the setup process. And let me know onces done and I will tell you what to-do next. 
-```
-Next,
-```text
-Use the `PROMPT_MODE.md` to create an subagent for [YOUR NEEDS].
+```mermaid
+flowchart TD
+    You["You (/chief-of-staff)"] --> CoS["Chief of Staff"]
+    CoS -->|"1. Reads project docs & agents"| Project[".claude/agents/*.md"]
+    CoS -->|"2. Uses installed specialists"| User["~/.claude/agents/*.md"]
+    CoS -->|"3. Delegates with briefs"| Specialists["UX Designer, Design Systems, Your Agents"]
+    Specialists -->|"REPORT BACK contract"| CoS
+    CoS -->|"Verifies DONE WHEN & summarizes"| You
 ```
 
-## Add a skill
+## Why use this?
 
-1. Create `~/.claude/my-skills/<name>/SKILL.md`, with a `name:` and `description:` in the frontmatter.
-2. Link it in, replacing `my-skill-name` with the folder name:
+- **Ask once, up front**: Gathers clarifying questions in a single batch instead of interrupting mid-task.
+- **Strict separation of concerns**: Chief of Staff manages, plans, and verifies; specialists own their domain and deliverables.
+- **Extensible team**: Works out of the box with the bundled agents and automatically picks up any custom or community agents you install in `~/.claude/agents/` or `.claude/agents/`.
+- **Project-local overrides**: Override any agent inside a specific repository by placing a customized copy in `<repo>/.claude/agents/<name>.md`.
+
+## Quick Start
+
+### Option 1: Install script (recommended)
+
+Clone the repository and run `./install.sh`:
 
 ```bash
-cd ~/.claude/skills && ln -s ../my-skills/my-skill-name my-skill-name
+git clone https://github.com/tharunS123/Chief-of-Staff.git
+cd Chief-of-Staff
+./install.sh
 ```
 
-3. Open a new session so the skill shows up.
+This symlinks `chief-of-staff/` into `~/.claude/skills/chief-of-staff` and all bundled agents into `~/.claude/agents/`.
 
-## Add an agent
-
-1. There prompting example in `PROMPT_MODEL.md` for formating your prompt for the subagent. 
-
-2. Create `~/.claude/my-skills/agents/<name>.md`, with a `name:` and `description:` in the frontmatter.
-3. Link it in, replacing `my-agent-name` with the file name:
+Useful flags:
 
 ```bash
-cd ~/.claude/agents && ln -s ../my-skills/agents/my-agent-name.md my-agent-name.md
+./install.sh --dry-run                         # Preview changes without modifying anything
+./install.sh --agents ux-designer              # Install Chief of Staff plus specific specialists
+./install.sh --copy                            # Copy files instead of symlinking
+./install.sh --project /path/to/your-repo      # Install into a project's .claude/ folder
+./install.sh --uninstall                       # Remove symlinks created by this repo
 ```
 
-4. Open a new session so the agent shows up.
+Open a **new Claude Code session** after installing so the skill and agents are loaded.
 
-Don't put skills in `~/.claude/skills/synced/`. Claude manages that folder, and it holds the shared skills it syncs, not yours.
+### Option 2: Let Claude Code set it up for you
 
-## What's here
+From inside a cloned copy of this repository, paste this prompt into Claude Code:
 
-Skills:
-- `chief-of-staff`: turns the session into the Chief of Staff for a job (`/chief-of-staff`).
+```text
+Run ./install.sh to install the chief-of-staff skill and agents into my Claude Code setup, verify the symlinks are in place, and let me know once it's done.
+```
 
-Agents:
-- `agents/chief-of-staff.md`: plans the work and delegates to the other agents.
-- `agents/ux-designer.md`: users, flows, screen states and interface copy.
-- `agents/design-systems.md`: tokens, components, patterns and design review.
+Then, whenever you want to add a new specialist to your team:
 
-Each project can have its own copy of an agent in its `.claude/agents/` folder. The project's copy is used inside that project, and this one is used everywhere else. The MUX repo has its own versions of these three.
+```text
+Use PROMPT_MODEL.md and agents/_template.md to create a new subagent for [YOUR NEEDS], validate it with ./scripts/validate-agents.sh, and install it with ./install.sh.
+```
+
+### Option 3: Manual symlink setup
+
+```bash
+mkdir -p ~/.claude/skills ~/.claude/agents
+
+# Link the /chief-of-staff skill
+ln -s "$(pwd)/chief-of-staff" ~/.claude/skills/chief-of-staff
+
+# Link the agents you want
+ln -s "$(pwd)/agents/chief-of-staff.md" ~/.claude/agents/chief-of-staff.md
+ln -s "$(pwd)/agents/ux-designer.md" ~/.claude/agents/ux-designer.md
+ln -s "$(pwd)/agents/design-systems.md" ~/.claude/agents/design-systems.md
+```
+
+> **Note:** Never place custom skills inside `~/.claude/skills/synced/`. Claude manages that directory for synced skills.
+
+## Usage
+
+In any project, start a new Claude Code session and run:
+
+```text
+/chief-of-staff Design and specify the onboarding flow for first-time teams
+```
+
+Or launch Claude Code directly with Chief of Staff as the main agent:
+
+```bash
+claude --agent chief-of-staff
+```
+
+### Team discovery order
+
+When a job starts, Chief of Staff assembles your team in this order:
+
+1. **Project agents** (`.claude/agents/*.md` in the current repo) — takes precedence when an agent exists in both project and user folders.
+2. **User-installed agents** (`~/.claude/agents/*.md`) — includes bundled agents from this repo plus any custom or community agents you install.
+3. **Other available agents** — any remaining agents exposed by Claude Code when no project or user specialist fits.
+
+If a task needs a role that none of your agents cover, Chief of Staff flags the gap and tells you what kind of specialist to add instead of trying to do the work itself.
+
+## Available Agents
+
+| Agent | File | Scope |
+| --- | --- | --- |
+| `chief-of-staff` | [`agents/chief-of-staff.md`](agents/chief-of-staff.md) | Orchestrates the job: asks upfront questions, plans tasks, briefs specialists, checks outputs, and summarizes results. |
+| `ux-designer` | [`agents/ux-designer.md`](agents/ux-designer.md) | Defines users, flows, empty/loading/error/success states, and interface copy in `docs/ux/`. |
+| `design-systems` | [`agents/design-systems.md`](agents/design-systems.md) | Maps designs to tokens, components, and patterns, writes proposals, and reviews UI specs/code in `docs/design-system/`. |
+
+## Skills
+
+| Skill | Path | Description |
+| --- | --- | --- |
+| `chief-of-staff` | [`chief-of-staff/SKILL.md`](chief-of-staff/SKILL.md) | Activates Chief of Staff mode in the current session via `/chief-of-staff`. |
+
+## Create Your Own Agent
+
+You can extend your team with any specialist—backend architect, QA reviewer, technical writer, database optimizer, or domain-specific expert:
+
+1. **Prompt Claude Code** using [`PROMPT_MODEL.md`](PROMPT_MODEL.md), or copy [`agents/_template.md`](agents/_template.md) to `agents/<your-agent-name>.md`.
+2. Fill in the YAML frontmatter (`name`, `description`, optional `disallowedTools` and `color`), clear `Boundaries`, and the standard `Report back` block so Chief of Staff can delegate and check work reliably.
+3. Add your agent to the **Available Agents** table above.
+4. Validate your changes:
+
+```bash
+./scripts/validate-agents.sh
+```
+
+5. Install locally and start a new Claude Code session:
+
+```bash
+./install.sh
+```
+
+## Contributing
+
+Contributions are welcome—especially new specialist agents that others can drop straight into their Chief of Staff workflow!
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for agent design guidelines, local validation steps, and pull request requirements. Every PR is automatically checked by `./scripts/validate-agents.sh`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

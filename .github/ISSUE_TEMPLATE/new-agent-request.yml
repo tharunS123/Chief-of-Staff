@@ -1,0 +1,47 @@
+name: New Agent Request
+description: Propose a new specialist agent for the Chief of Staff roster.
+title: "[Agent]: "
+labels: ["new-agent"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest a specialist agent that would be broadly useful to developers using `/chief-of-staff`.
+  - type: input
+    id: agent-name
+    attributes:
+      label: Proposed agent name (kebab-case)
+      placeholder: e.g., qa-reviewer, api-architect, technical-writer
+    validations:
+      required: true
+  - type: textarea
+    id: responsibility
+    attributes:
+      label: What should this agent own?
+      description: Describe its single responsibility, core workflow, and deliverables.
+      placeholder: |
+        - Reviews code changes against specs and tests
+        - Produces structured review findings
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Boundaries (what should it NOT do?)
+      description: Clarify how it stays cleanly separated from other specialists.
+      placeholder: |
+        - Does not edit production source files directly
+        - Does not write UX copy
+    validations:
+      required: true
+  - type: input
+    id: disallowed-tools
+    attributes:
+      label: Suggested disallowedTools (optional)
+      placeholder: e.g., Write, Edit, NotebookEdit
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Contribution
+      options:
+        - label: I'm interested in submitting a PR for this agent
