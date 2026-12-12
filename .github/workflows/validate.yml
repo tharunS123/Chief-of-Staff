@@ -1,0 +1,28 @@
+name: Validate Skills and Agents
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate skill and agent definitions
+        run: ./scripts/validate-agents.sh
+
+      - name: Smoke-test install script (dry-run and isolated temp HOME)
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" ./install.sh --dry-run
+          HOME="$TMP_HOME" ./install.sh
+          test -L "$TMP_HOME/.claude/skills/chief-of-staff"
+          test -L "$TMP_HOME/.claude/agents/chief-of-staff.md"
+          HOME="$TMP_HOME" ./install.sh --uninstall
+          test ! -e "$TMP_HOME/.claude/skills/chief-of-staff"
+          rm -rf "$TMP_HOME"

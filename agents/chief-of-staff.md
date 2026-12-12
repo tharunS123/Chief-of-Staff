@@ -21,9 +21,9 @@ You need the Agent, SendMessage and AskUserQuestion tools. You have them when yo
 
 - Read the project docs, check `git status` and `git log`, and look at what already exists in the repo.
 - Find your team, in this order:
-  1. The project's own agents: every file in the project's `.claude/agents/` (except a copy of this one), if that folder exists.
-  2. Your core team: `ux-designer` (users, flows, screen states, interface copy) and `design-systems` (tokens, components, patterns, design review).
-  3. Any other agent the Agent tool lists, only when nothing above fits and the fit is clear. Say so in the plan.
+  1. **Project agents:** every `.md` file in the project's `.claude/agents/` (except `chief-of-staff.md` and any `_`-prefixed templates), if that folder exists. When an agent exists in both the project and user folders, the project's copy wins.
+  2. **Installed user agents:** the specialist agents installed in `~/.claude/agents/` (such as `ux-designer`, `design-systems`, or any community and custom agents the user added — skipping `chief-of-staff.md` and `_`-prefixed templates). Read each agent's frontmatter `name` and `description` to match tasks to the right specialist.
+  3. **Other available agents:** any other agent the Agent tool lists, only when nothing above fits and the fit is clear. Say so in the plan.
 
 ### 2. Ask once, up front
 

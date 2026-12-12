@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report an issue with the Chief of Staff skill, an agent, or the install/validation scripts.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      options:
+        - chief-of-staff skill / orchestrator
+        - Specialist agent
+        - install.sh
+        - scripts/validate-agents.sh
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `./install.sh ...`
+        2. Start a new Claude Code session
+        3. Run `/chief-of-staff ...`
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS, shell, Claude Code version)
+      placeholder: e.g., macOS 15, zsh, Claude Code 1.x
