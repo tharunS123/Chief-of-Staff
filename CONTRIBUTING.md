@@ -38,10 +38,16 @@ PROPOSED DELETIONS: ...
    - `name` must be lowercase `kebab-case` and match the filename without `.md`.
    - `description` should clearly explain what the agent owns and does not own (Chief of Staff reads this to route tasks).
 4. **Add your agent to the catalog** in [`README.md`](README.md) under **Available Agents**.
-5. **Validate locally**:
+5. **Validate locally** (runs both agent validation and `install.sh` smoke tests):
 
 ```bash
-./scripts/validate-agents.sh
+./scripts/ci.sh
+```
+
+   Optionally enable the repo's pre-commit hook so checks run automatically before every commit:
+
+```bash
+git config core.hooksPath .githooks
 ```
 
 6. **Test it with Chief of Staff**:
@@ -51,9 +57,10 @@ PROPOSED DELETIONS: ...
 
 ## Pull Request Checks
 
-GitHub Actions automatically runs `./scripts/validate-agents.sh` on every pull request to verify:
+CircleCI (`.circleci/config.yml`) and the optional local pre-commit hook (`.githooks/pre-commit`) run `./scripts/ci.sh` to verify:
 
 - Valid YAML frontmatter (`name` matches filename, non-empty `description`).
 - Required `## Boundaries` and `## Report back` sections (including `STATUS:`, `CREATED / CHANGED:`, `HOW TO VERIFY:`, `QUESTIONS:`).
 - Matching entry in `README.md`.
+- Clean `install.sh` symlink, copy, selective agent, and uninstall behavior.
 - No stray OS metadata files (such as `.DS_Store`).

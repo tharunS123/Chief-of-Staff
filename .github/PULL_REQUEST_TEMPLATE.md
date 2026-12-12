@@ -18,7 +18,7 @@
 - [ ] Includes `## Report back` block (`STATUS`, `CREATED / CHANGED`, `HOW TO VERIFY`, `ASSUMPTIONS`, `QUESTIONS`, `PROPOSED DELETIONS`)
 - [ ] Added/updated entry in the **Available Agents** table in `README.md`
 - [ ] No private repo references, company-specific paths, or secrets
-- [ ] `./scripts/validate-agents.sh` passes locally
+- [ ] `./scripts/ci.sh` passes locally
 
 ## How It Was Tested
 

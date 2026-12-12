@@ -136,7 +136,7 @@ You can extend your team with any specialist—backend architect, QA reviewer, t
 
 Contributions are welcome—especially new specialist agents that others can drop straight into their Chief of Staff workflow!
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for agent design guidelines, local validation steps, and pull request requirements. Every PR is automatically checked by `./scripts/validate-agents.sh`.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for agent design guidelines, local validation steps (`./scripts/ci.sh` and pre-commit hooks), and pull request requirements. Every PR is checked via CircleCI (`.circleci/config.yml`).
 
 ## License
 
