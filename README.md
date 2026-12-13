@@ -111,6 +111,7 @@ If a task needs a role that none of your agents cover, Chief of Staff flags the 
 | `frontend-developer` | [`agents/frontend-developer.md`](agents/frontend-developer.md) | Implements production UI components, views, client state, accessibility, and frontend tests from UX and design-system specs. |
 | `swift-macos-engineer` | [`agents/swift-macos-engineer.md`](agents/swift-macos-engineer.md) | Builds native macOS apps, menu bar/HUD interfaces, TCC permission flows, and Swift packages using Swift 6, SwiftUI, and AppKit. |
 | `voice-ai-engineer` | [`agents/voice-ai-engineer.md`](agents/voice-ai-engineer.md) | Implements audio capture, VAD/turn-taking, streaming/batch ASR, TTS, barge-in, and transcript post-processing across local and cloud models. |
+| `privacy-engineer` | [`agents/privacy-engineer.md`](agents/privacy-engineer.md) | Implements and audits PII minimization, log/telemetry/AI-prompt redaction, consent and local-only gates, retention/erasure flows, and privacy canary tests. |
 
 ## Skills
 
