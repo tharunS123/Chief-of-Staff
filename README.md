@@ -106,6 +106,9 @@ If a task needs a role that none of your agents cover, Chief of Staff flags the 
 | `chief-of-staff` | [`agents/chief-of-staff.md`](agents/chief-of-staff.md) | Orchestrates the job: asks upfront questions, plans tasks, briefs specialists, checks outputs, and summarizes results. |
 | `ux-designer` | [`agents/ux-designer.md`](agents/ux-designer.md) | Defines users, flows, empty/loading/error/success states, and interface copy in `docs/ux/`. |
 | `design-systems` | [`agents/design-systems.md`](agents/design-systems.md) | Maps designs to tokens, components, and patterns, writes proposals, and reviews UI specs/code in `docs/design-system/`. |
+| `systems-architect` | [`agents/systems-architect.md`](agents/systems-architect.md) | Defines module/service boundaries, API/event contracts, resilience/security rules, and ADRs in `docs/architecture/`. |
+| `data-architect` | [`agents/data-architect.md`](agents/data-architect.md) | Designs domain schemas, constraints, indexes, zero-downtime migrations/backfills, lineage, and PII/retention rules in `docs/data/`. |
+| `frontend-developer` | [`agents/frontend-developer.md`](agents/frontend-developer.md) | Implements production UI components, views, client state, accessibility, and frontend tests from UX and design-system specs. |
 
 ## Skills
 
