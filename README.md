@@ -109,6 +109,8 @@ If a task needs a role that none of your agents cover, Chief of Staff flags the 
 | `systems-architect` | [`agents/systems-architect.md`](agents/systems-architect.md) | Defines module/service boundaries, API/event contracts, resilience/security rules, and ADRs in `docs/architecture/`. |
 | `data-architect` | [`agents/data-architect.md`](agents/data-architect.md) | Designs domain schemas, constraints, indexes, zero-downtime migrations/backfills, lineage, and PII/retention rules in `docs/data/`. |
 | `frontend-developer` | [`agents/frontend-developer.md`](agents/frontend-developer.md) | Implements production UI components, views, client state, accessibility, and frontend tests from UX and design-system specs. |
+| `swift-macos-engineer` | [`agents/swift-macos-engineer.md`](agents/swift-macos-engineer.md) | Builds native macOS apps, menu bar/HUD interfaces, TCC permission flows, and Swift packages using Swift 6, SwiftUI, and AppKit. |
+| `voice-ai-engineer` | [`agents/voice-ai-engineer.md`](agents/voice-ai-engineer.md) | Implements audio capture, VAD/turn-taking, streaming/batch ASR, TTS, barge-in, and transcript post-processing across local and cloud models. |
 
 ## Skills
 
