@@ -6,7 +6,7 @@ A Claude Code skill and community roster of specialist subagents. Start a job wi
 
 It’s just Markdown agents and a bash installer, with no extra dependencies, no build step, and nothing to compile.
 
-[See an illustrative run](#example-run) · [Quick Start](#quick-start)
+[See an example run](#example-run) · [Quick Start](#quick-start)
 
 ```mermaid
 flowchart TD
@@ -27,62 +27,73 @@ flowchart TD
 
 ## Example run
 
-*Illustrative example — trimmed for readability*
+Codex ran this example in a sample project using the repository’s Chief of Staff and specialist instructions, with the `/chief-of-staff` prompt as input.
 
-An onboarding request goes from one batch of questions to a UX spec, a component mapping, and a final check against the brief.
+![Opening Codex transcript showing the onboarding prompt, two clarifying questions, and the operator’s answers](assets/example-run.png)
 
 <details>
-<summary>Read the prompt, plan, specialist handoff, and verification</summary>
+<summary>Read the real run transcript</summary>
 
 **Prompt**
 
-```text
-/chief-of-staff Specify the empty state shown before a team sends its first invite.
-```
+> /chief-of-staff Design and specify the onboarding flow for first-time teams, including empty/loading/error states and the design-system tokens it needs
 
-**Chief of Staff asks both questions in one batch**
+**Chief of Staff | One batch of questions**
 
-1. Who should see this state? Team owners (recommended) or all members?
-2. Where should the primary action lead? The existing invite form (recommended) or a new setup step?
+> 1. Who starts onboarding: a team owner or an invited teammate?
+> 2. Are teammate invitations required or optional during setup?
 
-**You** choose team owners and the existing invite form.
+**Operator | Sample project defaults**
 
-**Chief of Staff shows the plan before dispatching**
+> 1. A team owner creates the workspace.
+> 2. Invitations are optional. Owners can skip to the dashboard.
 
-| Step | Owner | Inputs | Output | Depends on |
-| --- | --- | --- | --- | --- |
-| 1 | `ux-designer` | Your answers and the current invite flow | `docs/ux/first-invite.md` | Your answers |
-| 2 | `design-systems` | The UX spec and component inventory | `docs/design-system/specs/first-invite.md` | Verified output from step 1 |
+**Chief of Staff | Dependency-ordered plan**
+
+> 1. ux-designer: Use the sample project brief and the answers above to write docs/ux/onboarding.md. Depends on the opening decisions.
+> 2. design-systems: Use the verified UX spec to write docs/design-system/specs/onboarding.md. Depends on step 1 passing verification.
 
 **Brief sent to `ux-designer`**
 
-```text
-GOAL: Specify the empty state before a team's first invite.
-CONTEXT: Only team owners see it. The project already has an invite form.
-CREATE: docs/ux/first-invite.md
-DONE WHEN: The spec states when the empty state appears and disappears, gives
-  the exact primary action label, and routes it to the existing invite form.
-CONSTRAINTS / OUT OF SCOPE: UX docs only. No deletions, commits, or pushes.
-IF BLOCKED: Return QUESTIONS for decisions you need from the user.
-REPORT BACK: Use the standard report block.
-```
+> GOAL: Specify the first-time onboarding flow for a small-team workspace. \
+> CONTEXT: The team owner creates a workspace. Invites are optional and the owner can skip to the dashboard. The sample has no existing UI. Read its README.md. \
+> CREATE: docs/ux/onboarding.md \
+> DONE WHEN: The spec maps workspace creation, optional invites and the skip path to the dashboard. It documents empty, loading, error and success states with user-facing copy and recovery from a failed invite. \
+> CONSTRAINTS / OUT OF SCOPE: UX documentation only. No production code, token definitions, deletions, commits or pushes. \
+> IF BLOCKED: Return QUESTIONS for decisions outside the brief. \
+> REPORT BACK: Give STATUS, CREATED / CHANGED, HOW TO VERIFY, ASSUMPTIONS, QUESTIONS and PROPOSED DELETIONS.
 
-**`ux-designer` sends REPORT BACK**
+**`ux-designer` reports back**
 
-```text
-STATUS: done
-CREATED / CHANGED: docs/ux/first-invite.md
-HOW TO VERIFY: Read the Visibility and Primary action sections.
-ASSUMPTIONS: A successfully sent invite ends the empty state.
-QUESTIONS: None
-PROPOSED DELETIONS: None
-```
+> STATUS: done \
+> CREATED / CHANGED: docs/ux/onboarding.md \
+> HOW TO VERIFY: Read Flow for workspace creation, the optional invite, and the skip path to the dashboard. Read State matrix and Copy deck for all four states, 28 copy entries, and failed invite recovery. \
+> ASSUMPTIONS: A workspace name is the only required input. The sample covers one invite during setup. \
+> QUESTIONS: None \
+> PROPOSED DELETIONS: None
 
-**Chief of Staff verifies and closes out**
+**Chief of Staff checks the UX brief’s `DONE WHEN` criteria**
 
-- Opened the UX spec and checked each `DONE WHEN` item. The state appears for team owners with no sent invites and disappears after the first successful send. The primary action reads **Invite a teammate** and opens the existing invite form.
-- Sent the verified spec to `design-systems` and checked its output against that brief. The mapping uses the existing empty-state component and primary button, and keeps the label and destination from the UX spec.
-- Reported both deliverables to you with the first-send assumption. The job produced the UX spec and component mapping only.
+> PASS - Workspace creation leads to an optional invite. Both a confirmed send and skipping lead to the dashboard. \
+> PASS - The three screens cover empty, loading, error and success. The copy deck has 28 entries. \
+> PASS - A failed invite preserves the entered address and offers retry or skip. An unknown outcome offers a status check before retrying.
+
+[...]
+
+**`design-systems` reports back after the verified UX handoff**
+
+> STATUS: done \
+> CREATED / CHANGED: docs/design-system/specs/onboarding.md \
+> HOW TO VERIFY: Review the semantic color, spacing, and focus tokens. Check the 12 screen-state mappings, including the separate paths for confirmed invite failures and unknown outcomes. Follow the contrast and keyboard-focus checks. \
+> ASSUMPTIONS: The proposal covers the sample project's light theme and uses native form controls. \
+> QUESTIONS: None \
+> PROPOSED DELETIONS: None
+
+**Chief of Staff checks the design-system brief’s `DONE WHEN` criteria**
+
+> PASS - The proposal defines semantic color, spacing and focus tokens with values or aliases. \
+> PASS - Twelve screen-state mappings cover all three screens. Confirmed invite failure offers retry and skip. Unknown outcome calls for a status check before retry. \
+> PASS - The specified text, border, error and focus pairs meet their contrast thresholds. The spec lists keyboard and focus checks for implementation.
 
 </details>
 
