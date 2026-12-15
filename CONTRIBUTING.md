@@ -2,6 +2,8 @@
 
 Thanks for helping grow the Chief of Staff agent roster! This repository is designed so developers can share reusable, well-scoped specialist agents that work cleanly with `/chief-of-staff`.
 
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md) when contributing.
+
 ## Ways to Contribute
 
 - **Add a new specialist agent** (e.g., backend architect, QA reviewer, accessibility auditor, technical writer, database designer).
@@ -57,7 +59,9 @@ git config core.hooksPath .githooks
 
 ## Pull Request Checks
 
-CircleCI (`.circleci/config.yml`) and the optional local pre-commit hook (`.githooks/pre-commit`) run `./scripts/ci.sh` to verify:
+Run [`./scripts/ci.sh`](scripts/ci.sh) locally before opening a pull request. The optional local pre-commit hook (`.githooks/pre-commit`) runs the script, and [`.circleci/config.yml`](.circleci/config.yml) configures the same checks for CircleCI.
+
+The script checks the following.
 
 - Valid YAML frontmatter (`name` matches filename, non-empty `description`).
 - Required `## Boundaries` and `## Report back` sections (including `STATUS:`, `CREATED / CHANGED:`, `HOW TO VERIFY:`, `QUESTIONS:`).

@@ -1,6 +1,12 @@
 # Chief of Staff for Claude Code
 
+[![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE) [![Claude Code skill](https://img.shields.io/badge/Claude%20Code-Skill-blue)](chief-of-staff/SKILL.md)
+
 A Claude Code skill and community roster of specialist subagents. Start a job with `/chief-of-staff` and let one orchestrator clarify requirements up front, break work into a dependency-ordered plan, delegate tasks with structured briefs, verify deliverables against checkable criteria, and report back—without doing the implementation itself.
+
+It’s just Markdown agents and a bash installer, with no extra dependencies, no build step, and nothing to compile.
+
+[See an illustrative run](#example-run) · [Quick Start](#quick-start)
 
 ```mermaid
 flowchart TD
@@ -18,6 +24,69 @@ flowchart TD
 - **Strict separation of concerns**: Chief of Staff manages, plans, and verifies; specialists own their domain and deliverables.
 - **Extensible team**: Works out of the box with the bundled agents and automatically picks up any custom or community agents you install in `~/.claude/agents/` or `.claude/agents/`.
 - **Project-local overrides**: Override any agent inside a specific repository by placing a customized copy in `<repo>/.claude/agents/<name>.md`.
+
+## Example run
+
+*Illustrative example — trimmed for readability*
+
+An onboarding request goes from one batch of questions to a UX spec, a component mapping, and a final check against the brief.
+
+<details>
+<summary>Read the prompt, plan, specialist handoff, and verification</summary>
+
+**Prompt**
+
+```text
+/chief-of-staff Specify the empty state shown before a team sends its first invite.
+```
+
+**Chief of Staff asks both questions in one batch**
+
+1. Who should see this state? Team owners (recommended) or all members?
+2. Where should the primary action lead? The existing invite form (recommended) or a new setup step?
+
+**You** choose team owners and the existing invite form.
+
+**Chief of Staff shows the plan before dispatching**
+
+| Step | Owner | Inputs | Output | Depends on |
+| --- | --- | --- | --- | --- |
+| 1 | `ux-designer` | Your answers and the current invite flow | `docs/ux/first-invite.md` | Your answers |
+| 2 | `design-systems` | The UX spec and component inventory | `docs/design-system/specs/first-invite.md` | Verified output from step 1 |
+
+**Brief sent to `ux-designer`**
+
+```text
+GOAL: Specify the empty state before a team's first invite.
+CONTEXT: Only team owners see it. The project already has an invite form.
+CREATE: docs/ux/first-invite.md
+DONE WHEN: The spec states when the empty state appears and disappears, gives
+  the exact primary action label, and routes it to the existing invite form.
+CONSTRAINTS / OUT OF SCOPE: UX docs only. No deletions, commits, or pushes.
+IF BLOCKED: Return QUESTIONS for decisions you need from the user.
+REPORT BACK: Use the standard report block.
+```
+
+**`ux-designer` sends REPORT BACK**
+
+```text
+STATUS: done
+CREATED / CHANGED: docs/ux/first-invite.md
+HOW TO VERIFY: Read the Visibility and Primary action sections.
+ASSUMPTIONS: A successfully sent invite ends the empty state.
+QUESTIONS: None
+PROPOSED DELETIONS: None
+```
+
+**Chief of Staff verifies and closes out**
+
+- Opened the UX spec and checked each `DONE WHEN` item. The state appears for team owners with no sent invites and disappears after the first successful send. The primary action reads **Invite a teammate** and opens the existing invite form.
+- Sent the verified spec to `design-systems` and checked its output against that brief. The mapping uses the existing empty-state component and primary button, and keeps the label and destination from the UX spec.
+- Reported both deliverables to you with the first-send assumption. The job produced the UX spec and component mapping only.
+
+</details>
+
+**Prerequisites** — Claude Code installed, macOS or Linux with bash, and Git. Windows and WSL are untested.
 
 ## Quick Start
 
@@ -142,7 +211,9 @@ You can extend your team with any specialist—backend architect, QA reviewer, t
 
 Contributions are welcome—especially new specialist agents that others can drop straight into their Chief of Staff workflow!
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for agent design guidelines, local validation steps (`./scripts/ci.sh` and pre-commit hooks), and pull request requirements. Every PR is checked via CircleCI (`.circleci/config.yml`).
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for agent design guidelines, local validation steps, and pull request requirements. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Run [`./scripts/ci.sh`](scripts/ci.sh) locally. The same checks are configured in [`.circleci/config.yml`](.circleci/config.yml).
 
 ## License
 
