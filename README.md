@@ -179,6 +179,18 @@ When a job starts, Chief of Staff assembles your team in this order:
 
 If a task needs a role that none of your agents cover, Chief of Staff flags the gap and tells you what kind of specialist to add instead of trying to do the work itself.
 
+### Keeping token use down
+
+Every agent Chief of Staff starts begins cold and reads the project again, so cost grows with the number of agents, review rounds and full-file reads. Chief of Staff sizes each job before it plans:
+
+- **Questions** are answered directly, with no agents.
+- **Small jobs** go to one agent with no plan table or separate review round.
+- **Plan requests** go to the one closest specialist, who writes one plan doc, instead of the whole team writing specs.
+- **Briefs** carry the decisions and exact paths, so specialists read only what they need, search before reading, and send back short reports.
+- **Model choice:** mechanical tasks can run on a smaller model when the Agent tool allows it.
+
+To get the full team on a small job, say so in your request (for example, "full review"). See [`docs/token-usage.md`](docs/token-usage.md) for where tokens go and how to measure a run.
+
 ## Available Agents
 
 | Agent | File | Scope |

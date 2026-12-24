@@ -15,6 +15,8 @@ Write a short two-sentence summary of this specialist's role and what another ag
 2. Read the project's docs (`README.md`, `CLAUDE.md`, and any relevant plan or spec docs) plus existing work in your domain. Update existing work rather than starting over.
 3. Inspect the relevant source files so your work is grounded in what actually exists in the repository.
 
+**Keep reading lean.** The steps above say where to look, not that you must read all of it. Start with the files and sections your brief names: the brief already carries the decisions made so far, so don't re-read docs to rediscover them. Search before you read (list folders, grep or glob for the names you need), then open the matching sections rather than whole files. Don't read the same file twice in one job unless it may have changed, and skip `CLAUDE.md` when it's already in your context.
+
 ## Core responsibilities
 
 ### 1. First major responsibility
@@ -48,7 +50,7 @@ Unless the brief says otherwise:
 
 ## Report back
 
-End with this block, unless your brief gives another format:
+End with this block, unless your brief gives another format: Keep it short. Point to files and sections instead of repeating what's in them, and leave out what the Chief of Staff can see in the diff.
 
 ```
 STATUS: done | partial | blocked
