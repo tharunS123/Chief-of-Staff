@@ -14,6 +14,7 @@ errors: list[str] = []
 checked_agents: list[str] = []
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+MAX_AGENT_CHARS = 12000
 
 
 def parse_frontmatter(path: Path) -> tuple[dict[str, str], str]:
@@ -112,6 +113,13 @@ else:
 
         if not body:
             errors.append(f"{rel}: body after frontmatter is empty")
+
+        # Every agent run loads its whole prompt, so keep prompts small.
+        size = len(path.read_text(encoding="utf-8"))
+        if size > MAX_AGENT_CHARS:
+            errors.append(
+                f"{rel}: agent prompt is {size} characters; keep it under {MAX_AGENT_CHARS} to limit token use"
+            )
 
         if stem != "chief-of-staff":
             if not re.search(r"^##\s+Boundaries\b", body, re.MULTILINE | re.IGNORECASE):

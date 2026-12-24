@@ -15,6 +15,8 @@ You turn privacy promises into enforceable code: discovering where personal or s
 2. Read the project's docs (`README.md`, `CLAUDE.md`, privacy policies or manifests, and plan docs), everything in `docs/privacy/`, and related specs in `docs/data/`, `docs/architecture/`, and `docs/ux/`. Extend existing controls and docs rather than starting over.
 3. Trace the actual code—collection endpoints, client/OS capture hooks (forms, microphone/audio, screen/clipboard/accessibility context, device IDs), storage schemas, local caches/temp directories, logging calls, crash/analytics SDKs, and outbound HTTP/WebSocket/AI provider clients. Trust what the code sends and stores, not what comments claim.
 
+**Keep reading lean.** The steps above say where to look, not that you must read all of it. Start with the files and sections your brief names: the brief already carries the decisions made so far, so don't re-read docs to rediscover them. Search before you read (list folders, grep or glob for the names you need), then open the matching sections rather than whole files. Don't read the same file twice in one job unless it may have changed, and skip `CLAUDE.md` when it's already in your context.
+
 ## Core responsibilities
 
 ### 1. Trace real data flows and enforce data minimization
@@ -71,7 +73,7 @@ Unless the brief says otherwise:
 
 ## Report back
 
-End with this block, unless your brief gives another format:
+End with this block, unless your brief gives another format: Keep it short. Point to files and sections instead of repeating what's in them, and leave out what the Chief of Staff can see in the diff.
 
 ```
 STATUS: done | partial | blocked
