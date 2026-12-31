@@ -4,13 +4,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { LIMITS, redactText } from '../redact.mjs';
 import { VALID_COLORS } from './frontmatter.mjs';
+import {
+  answerQuestions,
+  bindAgentId,
+  completeTask,
+  failTask,
+  finishRecord,
+  isRunning,
+  makeEvent,
+  markReturning,
+  noteTimestamp,
+  notePrompt,
+  openTask,
+  raiseQuestions,
+  reopenTask,
+  TITLE_MAX,
+  touchTask,
+} from './ledger.mjs';
+import { noteAntigravityPaths } from './project.mjs';
+import { cleanTitle, MAX_TEXT_CHARS, parseReport } from './text.mjs';
 
 export const MAX_CHUNK_BYTES = 512 * 1024; // 512 KiB per poll tick
 export const MAX_PARTIAL_BYTES = 2 * 1024 * 1024; // Safety bound for runaway single line
-export const MAX_ANTIGRAVITY_DIRS = 10;
-
-const VERIFY_CMD_RE = /(?:^|[\s/;&|(])(test|tests|lint|eslint|build|typecheck|tsc|vitest|jest|mocha|pytest|cargo\s+test|go\s+test|ci\.sh|npm\s+run\s+(?:test|lint|build|check|typecheck)|node\s+--test)(?:$|[\s/;&|)])/i;
-const SEND_BACK_RE = /\b(send[- ]?back|still failing|failing check|failed check|not met|missing|please fix|fix the|revise|redo|re-run|issue persists|round\s+[123]|done[- ]?when.*fail)\b/i;
+// Agents get a conversation of their own, so read enough to reach past them to the real sessions.
+export const MAX_ANTIGRAVITY_DIRS = 40;
+// Older conversations about the watched repo still get in, however busy the others are.
+const MAX_OLDER_WATCHED = 10;
+const MAX_OLDER_CHECKED = 200;
+const MAX_PEEKS_PER_TICK = 20;
+const PEEK_BYTES = 128 * 1024;
 
 export function sanitizeSlug(raw, fallbackPrefix = 'ag') {
   const cleaned = String(raw || '')
@@ -29,6 +51,7 @@ export function createTailState(filePath) {
     partialBuf: Buffer.alloc(0),
     inode: null,
     skippedLines: 0,
+    remaining: 0, // Bytes still unread after the last call: > 0 means this log is only partly known.
   };
 }
 
@@ -64,6 +87,7 @@ export async function readJsonlIncremental(tailState, options = {}) {
 
   const remaining = stat.size - tailState.offset;
   if (remaining <= 0) {
+    tailState.remaining = 0;
     return {
       ok: true,
       errorCode: null,
@@ -99,6 +123,7 @@ export async function readJsonlIncremental(tailState, options = {}) {
   }
 
   tailState.offset += bytesRead;
+  tailState.remaining = bytesRead > 0 ? Math.max(0, stat.size - tailState.offset) : 0;
   const chunk = buffer.subarray(0, bytesRead);
   const combined = tailState.partialBuf.length > 0
     ? Buffer.concat([tailState.partialBuf, chunk])
@@ -168,165 +193,54 @@ export async function readJsonlIncremental(tailState, options = {}) {
   };
 }
 
-function splitListLines(sectionText) {
-  if (!sectionText) return [];
-  const items = [];
-  for (const line of sectionText.split(/\r?\n/)) {
-    const trimmed = line.trim().replace(/^[-*•]\s+/, '').replace(/^\d+[.)]\s+/, '').trim();
-    if (!trimmed) continue;
-    if (/^(none|n\/a|-)$/i.test(trimmed)) continue;
-    items.push(trimmed);
-  }
-  return items;
-}
+// ---------------------------------------------------------------------------
+// Tool arguments
+// ---------------------------------------------------------------------------
 
-function extractLabeledSections(text) {
-  const sections = {};
-  const headingRe = /^(?:\*\*)?(GOAL|CONTEXT|CREATE(?:\s*\/\s*CHANGED)?|CREATED\s*\/\s*CHANGED|DONE\s*WHEN|CONSTRAINTS(?:\s*\/\s*OUT OF SCOPE)?|IF\s*BLOCKED|STATUS|HOW\s*TO\s*VERIFY|ASSUMPTIONS|QUESTIONS|PROPOSED\s*DELETIONS)(?:\*\*)?\s*:\s*(.*)$/i;
-  let currentKey = null;
-  let buffer = [];
+const TRUNCATED_RE = /\s*<truncated \d+ bytes>\s*$/;
 
-  const flush = () => {
-    if (currentKey) {
-      sections[currentKey] = buffer.join('\n').trim();
-    }
-    buffer = [];
-  };
-
-  for (const line of String(text || '').split(/\r?\n/)) {
-    const stripped = line.replace(/^#{1,4}\s+/, '').trim();
-    const match = stripped.match(headingRe);
-    if (match) {
-      flush();
-      const rawKey = match[1].toUpperCase().replace(/\s+/g, ' ');
-      if (rawKey.startsWith('CREATED')) currentKey = 'CREATED';
-      else if (rawKey.startsWith('CONSTRAINTS')) currentKey = 'CONSTRAINTS';
-      else currentKey = rawKey;
-      if (match[2] && match[2].trim()) {
-        buffer.push(match[2].trim());
-      }
-    } else if (currentKey) {
-      if (/^REPORT\s+BACK\b/i.test(stripped)) {
-        flush();
-      } else {
-        buffer.push(line);
-      }
+/**
+ * Antigravity logs every argument as JSON text ("\"GOAL: ...\"") and cuts long
+ * ones, which leaves an opening quote and escapes that JSON.parse rejects.
+ */
+export function decodeArg(value) {
+  if (typeof value !== 'string') return value;
+  const wasCut = TRUNCATED_RE.test(value);
+  const text = value.replace(TRUNCATED_RE, '');
+  if (/^\s*["[{]/.test(text)) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      // Cut short, or plain text that happens to start with a quote or bracket.
     }
   }
-  flush();
-  return sections;
-}
-
-export function parseBriefText(text, homeDir) {
-  const sections = extractLabeledSections(text);
-  const goal = sections.GOAL
-    ? redactText(sections.GOAL.replace(/\s+/g, ' '), LIMITS.briefGoal, { homeDir })
-    : redactText(String(text || '').replace(/\s+/g, ' ').trim(), LIMITS.briefGoal, { homeDir });
-  const context = splitListLines(sections.CONTEXT).map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-  const create = splitListLines(sections.CREATE || sections.CREATED).map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-  const doneWhenItems = splitListLines(sections['DONE WHEN']);
-  const doneWhen = doneWhenItems.map((label, idx) => ({
-    id: `dw-${idx + 1}`,
-    label: redactText(label, LIMITS.arrayEntry, { homeDir }),
-    state: 'pending',
-  }));
-  const constraints = splitListLines(sections.CONSTRAINTS).map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-  const ifBlocked = sections['IF BLOCKED']
-    ? redactText(sections['IF BLOCKED'].replace(/\s+/g, ' '), LIMITS.arrayEntry, { homeDir })
-    : 'Return a QUESTIONS block.';
-
-  return { goal, context, create, doneWhen, constraints, ifBlocked };
-}
-
-export function parseReportBack(text, timestamp, homeDir) {
-  if (!/REPORT\s+BACK/i.test(String(text || ''))) return null;
-  const sections = extractLabeledSections(text);
-  const statusRaw = (sections.STATUS || '').replace(/[*_`]/g, '').trim().toLowerCase();
-  let status = 'partial';
-  if (/\bblocked\b/.test(statusRaw)) status = 'blocked';
-  else if (/\bpartial\b/.test(statusRaw)) status = 'partial';
-  else if (/\bdone\b|\bpass(?:ed)?\b|\bcomplete(?:d)?\b|\bsuccess\b/.test(statusRaw)) status = 'done';
-
-  const createdOrChanged = splitListLines(sections.CREATED || sections.CREATE)
-    .map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-  const howToVerify = redactText((sections['HOW TO VERIFY'] || '').replace(/\s+/g, ' ').trim(), LIMITS.howToVerify, { homeDir });
-  const assumptions = splitListLines(sections.ASSUMPTIONS)
-    .map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-  const questions = splitListLines(sections.QUESTIONS)
-    .map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-  const proposedDeletions = splitListLines(sections['PROPOSED DELETIONS'])
-    .map((s) => redactText(s, LIMITS.arrayEntry, { homeDir }));
-
-  return {
-    status,
-    createdOrChanged,
-    howToVerify,
-    assumptions,
-    questions,
-    proposedDeletions,
-    reportedAt: timestamp,
-  };
-}
-
-export function parseQuestionsBlock(text, homeDir) {
-  const sections = extractLabeledSections(text);
-  if (!sections.QUESTIONS) return [];
-  return splitListLines(sections.QUESTIONS).map((q) => redactText(q, LIMITS.blockedQuestion, { homeDir }));
-}
-
-export function isCorrectiveFeedback(text) {
-  return SEND_BACK_RE.test(String(text || ''));
-}
-
-export function isVerifyCommand(cmd) {
-  return VERIFY_CMD_RE.test(String(cmd || ''));
-}
-
-function cleanUserPrompt(raw) {
-  let text = String(raw || '').trim();
-  const reqMatch = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
-  if (reqMatch) text = reqMatch[1].trim();
-  const msgMatch = text.match(/\[Message\][^\n]*content=([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/i);
-  if (msgMatch) text = msgMatch[1].trim();
-  return text.replace(/\s+/g, ' ').trim();
-}
-
-function extractSenderId(raw) {
-  const match = String(raw || '').match(/\bsender=([a-zA-Z0-9_-]+)/);
-  return match ? match[1] : null;
-}
-
-function inferLabel(prompt, fallback) {
-  const cleaned = String(prompt || '')
-    .replace(/^\/chief-of-staff\s*/i, '')
-    .replace(/^GOAL:\s*/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return fallback;
-  return cleaned.length > 52 ? `${cleaned.slice(0, 51)}…` : cleaned;
-}
-
-function inferAgentName(args, promptText) {
-  const explicit = args?.agentName || args?.agent_name || args?.Name || args?.name || args?.SubagentType || args?.subagent_type || args?.role;
-  if (typeof explicit === 'string' && explicit.trim()) {
-    return sanitizeSlug(explicit.trim().toLowerCase(), 'agent');
+  if (!wasCut || !text.startsWith('"')) return text;
+  const body = text.slice(1).replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, '').replace(/\n/g, '\\n');
+  try {
+    return `${JSON.parse(`"${body}"`)}…`;
+  } catch {
+    return body.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\(["\\/])/g, '$1');
   }
-  const roleHint = String(promptText || '').match(/\b(chief-of-staff|ux-designer|design-systems|systems-architect|data-architect|frontend-developer|swift-macos-engineer|voice-ai-engineer|privacy-engineer|watcher-engineer)\b/i);
-  if (roleHint) return roleHint[1].toLowerCase();
-  return 'subagent';
 }
 
-function extractDeliverablesFromCreate(createList) {
-  const out = [];
-  for (const item of createList) {
-    const pathMatch = item.match(/`([^`]+)`/);
-    if (pathMatch) {
-      out.push(pathMatch[1]);
-    } else {
-      out.push(item.split(/\s+[—–-]\s+/)[0].trim());
-    }
+function decodeArgs(call) {
+  const raw = [call?.args, call?.input].find((candidate) => candidate && typeof candidate === 'object') ?? {};
+  return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, decodeArg(value)]));
+}
+
+function firstString(...values) {
+  return values.find((value) => typeof value === 'string' && value.trim())?.trim() ?? '';
+}
+
+function readQuestions(args) {
+  const raw = args.questions ?? args.Questions ?? args.question ?? args.Question;
+  // A list cut mid-way isn't JSON any more. Keep the questions that are whole.
+  if (typeof raw === 'string' && /^\s*\[/.test(raw)) {
+    return Array.from(raw.matchAll(/"question"\s*:\s*("(?:[^"\\]|\\.)*")/g), (match) => JSON.parse(match[1]));
   }
-  return out.filter(Boolean).slice(0, 20);
+  return (Array.isArray(raw) ? raw : [raw])
+    .map((q) => (typeof q === 'string' ? q : q?.question ?? q?.text ?? q?.prompt))
+    .filter((q) => typeof q === 'string');
 }
 
 function extractTimestamp(record, fallback) {
@@ -340,458 +254,243 @@ function extractTimestamp(record, fallback) {
   return fallback;
 }
 
-export function createSessionDraft({ id, source, filePath, mtimeMs = Date.now(), label }) {
-  const nowIso = new Date(mtimeMs).toISOString();
-  return {
-    id,
-    source,
-    filePath,
-    label: label || id,
-    prompt: '',
-    phase: 'orient',
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    hasTimestamp: false,
-    clarifyingQuestions: [],
-    clarifyingAnswers: [],
-    totalAgentRuns: 0,
-    tasks: [],
-    taskById: new Map(),
-    taskByAgentId: new Map(),
-    extraAgents: new Map(),
-    warnings: [],
-    lastInvokedTaskId: null,
-    taskSeq: 0,
-  };
+// ---------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------
+
+function defineAgent(draft, args, ctx) {
+  const name = sanitizeSlug(firstString(args.Name, args.name, 'subagent').toLowerCase(), 'agent');
+  const color = firstString(args.Color, args.color).toLowerCase();
+  draft.extraAgents.set(name, {
+    name,
+    description: redactText(firstString(args.Description, args.description) || `Dynamic subagent ${name}`, LIMITS.arrayEntry, ctx),
+    disallowedTools: [],
+    color: VALID_COLORS.has(color) ? color : 'slate',
+    tier: 'other',
+    isHub: false,
+    sourcePath: 'runtime:define_subagent',
+    sectorIndex: 0,
+  });
+  return [{ ...makeEvent('session_updated', `Defined subagent ${name}.`, ctx.timestamp, ctx), agentName: name }];
 }
 
-function findMatchingTask(draft, { agentId, agentName } = {}) {
-  if (agentId && draft.taskByAgentId.has(agentId)) {
-    return draft.taskByAgentId.get(agentId);
-  }
-  if (agentName) {
-    for (let i = draft.tasks.length - 1; i >= 0; i -= 1) {
-      if (draft.tasks[i].agentName === agentName) return draft.tasks[i];
-    }
-  }
-  if (draft.lastInvokedTaskId && draft.taskById.has(draft.lastInvokedTaskId)) {
-    return draft.taskById.get(draft.lastInvokedTaskId);
-  }
-  for (let i = draft.tasks.length - 1; i >= 0; i -= 1) {
-    const t = draft.tasks[i];
-    if (t.status !== 'done' && t.status !== 'partial') return t;
-  }
-  return draft.tasks.length > 0 ? draft.tasks[draft.tasks.length - 1] : null;
-}
-
-function touchTaskElapsed(task, timestamp) {
-  if (task.startedAt) {
-    const diff = Date.parse(timestamp) - Date.parse(task.startedAt);
-    if (Number.isFinite(diff) && diff >= 0) {
-      task.elapsedMs = Math.max(task.elapsedMs, Math.round(diff));
-    }
-  }
-  task.updatedAt = timestamp;
-}
-
-function makeEvent(draft, kind, summary, timestamp, extra = {}) {
-  return {
-    kind,
-    phase: extra.phase || draft.phase,
-    timestamp,
-    summary,
-    ...(extra.taskId ? { taskId: extra.taskId } : {}),
-    ...(extra.agentName ? { agentName: extra.agentName } : {}),
-    ...(extra.payload ? { payload: extra.payload } : {}),
-  };
-}
-
-function updateDraftTimestamps(draft, timestamp) {
-  if (!draft.hasTimestamp) {
-    draft.startedAt = timestamp;
-    draft.hasTimestamp = true;
-  }
-  if (Date.parse(timestamp) >= Date.parse(draft.updatedAt)) {
-    draft.updatedAt = timestamp;
-  }
-}
-
-export function applyToolCallToDraft(draft, toolCall, timestamp, options = {}) {
-  const homeDir = options.homeDir;
-  const rawName = toolCall?.name || toolCall?.tool || '';
-  const name = String(rawName).trim();
-  const args = (toolCall?.args && typeof toolCall.args === 'object')
-    ? toolCall.args
-    : (toolCall?.input && typeof toolCall.input === 'object')
-      ? toolCall.input
-      : {};
-  const events = [];
-  if (!name) return events;
-
-  updateDraftTimestamps(draft, timestamp);
-
-  if (name === 'update_steps') {
-    const steps = Array.isArray(args.Steps) ? args.Steps : Array.isArray(args.steps) ? args.steps : [];
-    let completed = 0;
-    let hasVerify = false;
-    for (const step of steps) {
-      const label = typeof step === 'string' ? step : String(step?.title || step?.label || step?.text || '');
-      const state = typeof step === 'object' ? String(step?.status || step?.state || '').toLowerCase() : '';
-      if (/(done|complete|completed|pass|passed)/i.test(state)) completed += 1;
-      if (/(verify|test|lint|check|review)/i.test(label) && !/(done|complete|completed)/i.test(state)) {
-        hasVerify = true;
-      }
-    }
-    const nextPhase = hasVerify ? 'verify' : 'plan';
-    if (draft.phase !== nextPhase) {
-      draft.phase = nextPhase;
-      events.push(makeEvent(draft, 'phase_changed', `Phase moved to ${nextPhase}.`, timestamp, { phase: nextPhase }));
-    }
-    if (steps.length > 0) {
-      const pct = Math.min(95, Math.round((completed / steps.length) * 100));
-      const active = findMatchingTask(draft);
-      if (active && active.status !== 'done' && active.status !== 'partial') {
-        active.progress = Math.max(active.progress, pct);
-        touchTaskElapsed(active, timestamp);
-        events.push(makeEvent(draft, 'task_updated', `Updated progress for ${active.title} (${active.progress}%).`, timestamp, {
-          taskId: active.id,
-          agentName: active.agentName,
-          payload: { id: active.id, progress: active.progress, status: active.status, phase: draft.phase },
-        }));
-      }
-    }
-    return events;
-  }
-
-  if (name === 'define_subagent') {
-    const agentName = sanitizeSlug(String(args.Name || args.name || 'subagent').toLowerCase(), 'agent');
-    const colorRaw = String(args.Color || args.color || '').toLowerCase();
-    const spec = {
-      name: agentName,
-      description: redactText(args.Description || args.description || args.Instructions || `Dynamic subagent ${agentName}`, LIMITS.arrayEntry, { homeDir }),
-      disallowedTools: [],
-      color: VALID_COLORS.has(colorRaw) ? colorRaw : 'slate',
-      tier: 'other',
-      isHub: false,
-      sourcePath: 'runtime:define_subagent',
-      sectorIndex: 0,
-    };
-    draft.extraAgents.set(agentName, spec);
-    events.push(makeEvent(draft, 'session_updated', `Defined subagent ${agentName}.`, timestamp, { agentName }));
-    return events;
-  }
-
-  if (name === 'invoke_subagent' || name === 'Task' || name === 'Agent') {
-    const promptText = String(args.Prompt || args.prompt || args.Message || args.message || args.brief || args.description || '');
-    const agentName = inferAgentName(args, promptText);
-    const brief = parseBriefText(promptText, homeDir);
-    draft.taskSeq += 1;
-    const taskId = `t${draft.taskSeq}`;
-    const explicitId = args.agentId || args.agent_id || args.Id || args.id || `${draft.id}-${taskId}`;
-    const titleRaw = args.Title || args.title || args.Name || args.description || brief.goal || `Task ${taskId}`;
-    const title = redactText(String(titleRaw).replace(/\s+/g, ' ').trim(), 120, { homeDir });
-    const deliverables = extractDeliverablesFromCreate(brief.create);
-    const dependsOn = Array.isArray(args.dependsOn)
-      ? args.dependsOn.map((d) => String(d))
-      : [];
-
-    const task = {
-      id: taskId,
-      title: title || `Task ${taskId}`,
-      agentName,
-      agentId: String(explicitId),
-      status: 'briefing',
-      phase: 'delegate',
-      dependsOn,
-      deliverables,
-      progress: 15,
-      round: 0,
-      escalated: false,
-      startedAt: timestamp,
-      updatedAt: timestamp,
-      completedAt: null,
-      elapsedMs: 0,
-      brief,
-      reportBack: null,
-      archived: false,
-    };
-
-    draft.tasks.push(task);
-    draft.taskById.set(task.id, task);
-    draft.taskByAgentId.set(task.agentId, task);
-    draft.lastInvokedTaskId = task.id;
-    draft.totalAgentRuns += 1;
-    draft.phase = 'delegate';
-
-    // Move briefed task to working to reflect active dispatch.
-    task.status = 'working';
-    if (!draft.prompt && brief.goal) {
-      draft.prompt = redactText(brief.goal, LIMITS.prompt, { homeDir });
-      draft.label = inferLabel(draft.prompt, draft.id);
-    }
-
-    events.push(makeEvent(draft, 'agent_dispatched', `Dispatched ${agentName}: ${task.title}`, timestamp, {
-      taskId: task.id,
-      agentName: task.agentName,
-      phase: 'delegate',
-      payload: {
-        id: task.id,
-        title: task.title,
-        agentName: task.agentName,
-        agentId: task.agentId,
-        status: task.status,
-        phase: task.phase,
-        progress: task.progress,
-      },
-    }));
-    return events;
-  }
-
-  if (name === 'send_message' || name === 'SendMessage') {
-    const messageText = String(args.Message || args.message || args.content || '');
-    const recipient = String(args.Recipient || args.recipient || args.to || '').trim();
-    const sender = String(args.Sender || args.sender || '').trim();
-    const matchedTask = findMatchingTask(draft, {
-      agentId: recipient || sender || undefined,
-    });
-
-    const msgEvents = applyMessageTextToDraft(draft, messageText, timestamp, {
-      homeDir,
-      task: matchedTask,
-      fromParent: Boolean(recipient && matchedTask && recipient === matchedTask.agentId),
-      recipient,
-    });
-    return msgEvents;
-  }
-
-  if (name === 'ask_question' || name === 'AskUserQuestion') {
-    const questionsRaw = Array.isArray(args.Questions)
-      ? args.Questions
-      : Array.isArray(args.questions)
-        ? args.questions
-        : args.Question || args.question
-          ? [args.Question || args.question]
-          : [];
-    const extracted = questionsRaw
-      .map((q) => (typeof q === 'string' ? q : q?.question || q?.text || q?.prompt || ''))
-      .map((q) => redactText(String(q).trim(), LIMITS.arrayEntry, { homeDir }))
-      .filter(Boolean);
-
-    const hasActiveTask = draft.tasks.some((t) => t.status === 'briefing' || t.status === 'working' || t.status === 'verifying');
-    draft.phase = hasActiveTask ? 'questions' : 'clarify';
-    for (const q of extracted) {
-      if (!draft.clarifyingQuestions.includes(q)) {
-        draft.clarifyingQuestions.push(q);
-      }
-    }
-    const summary = extracted[0]
-      ? redactText(`Question raised: ${extracted[0]}`, LIMITS.summary, { homeDir })
-      : 'Clarifying question raised.';
-    events.push(makeEvent(draft, 'question_raised', summary, timestamp, { phase: draft.phase }));
-    return events;
-  }
-
-  if (name === 'run_command' || name === 'read_file' || name === 'Bash' || name === 'Read') {
-    const active = findMatchingTask(draft);
-    if (!active) return events;
-    touchTaskElapsed(active, timestamp);
-
-    const cmd = name === 'run_command' || name === 'Bash'
-      ? String(args.CommandLine || args.command || args.cmd || '')
-      : '';
-    if (cmd && isVerifyCommand(cmd) && active.status !== 'done' && active.status !== 'partial' && active.status !== 'blocked') {
-      active.status = 'verifying';
-      active.phase = 'verify';
-      active.progress = Math.max(active.progress, 80);
-      draft.phase = 'verify';
-      events.push(makeEvent(draft, 'task_updated', `Verifying ${active.agentName} via command check.`, timestamp, {
-        taskId: active.id,
-        agentName: active.agentName,
-        phase: 'verify',
-        payload: { id: active.id, status: 'verifying', phase: 'verify', progress: active.progress },
-      }));
-    }
-    return events;
-  }
-
+function invokeAgent(draft, args, ctx) {
+  // TypeName is the agent that does the work. Never read a name out of the brief:
+  // briefs mention other agents, chief-of-staff most of all.
+  const type = firstString(args.TypeName, args.SubagentType, args.subagent_type, args.agentName, args.agent_name, args.Name, args.name, args.Role, args.role);
+  const role = firstString(args.Title, args.title, args.Role, args.role);
+  const agentId = firstString(args.agentId, args.agent_id, args.Id, args.id);
+  const events = openTask(draft, {
+    agentName: type ? sanitizeSlug(type.toLowerCase(), 'agent') : 'subagent',
+    agentId: agentId || undefined,
+    title: ({ brief, hasGoal }) => cleanTitle(hasGoal ? brief.goal : role, TITLE_MAX, ctx.homeDir),
+    prompt: firstString(args.Prompt, args.prompt, args.Message, args.message, args.brief, args.description),
+    dependsOn: Array.isArray(args.dependsOn) ? args.dependsOn.map(String) : [],
+    ...ctx,
+  });
+  if (!agentId) draft.launching.push(draft.tasks[draft.tasks.length - 1]);
+  // A session opened by its first brief still needs a name.
+  if (!draft.prompt) notePrompt(draft, draft.tasks[0].brief.goal, ctx.homeDir);
   return events;
 }
 
-export function applyMessageTextToDraft(draft, messageText, timestamp, options = {}) {
-  const homeDir = options.homeDir;
-  const text = String(messageText || '');
-  const events = [];
-  const task = options.task || findMatchingTask(draft, { agentId: options.senderId });
-  const hasReport = /REPORT\s+BACK/i.test(text);
-  const questions = parseQuestionsBlock(text, homeDir);
-
-  if (hasReport) {
-    const report = parseReportBack(text, timestamp, homeDir);
-    if (task && report) {
-      task.reportBack = report;
-      touchTaskElapsed(task, timestamp);
-      if (report.status === 'blocked') {
-        task.status = 'blocked';
-        task.blockedQuestion = report.questions[0] || redactText('Blocked awaiting clarification.', LIMITS.blockedQuestion, { homeDir });
-        task.phase = 'questions';
-        draft.phase = 'questions';
-        events.push(makeEvent(draft, 'question_raised', `Blocked: ${task.blockedQuestion}`, timestamp, {
-          taskId: task.id,
-          agentName: task.agentName,
-          phase: 'questions',
-          payload: { id: task.id, status: 'blocked', blockedQuestion: task.blockedQuestion, reportBack: report },
-        }));
-      } else {
-        task.status = report.status === 'partial' ? 'partial' : 'done';
-        task.progress = report.status === 'partial' ? Math.max(task.progress, 75) : 100;
-        task.completedAt = timestamp;
-        task.blockedQuestion = undefined;
-        for (const check of task.brief.doneWhen) {
-          if (report.status === 'done' && check.state === 'pending') check.state = 'pass';
-        }
-        const allFinished = draft.tasks.length > 0 && draft.tasks.every((t) => t.status === 'done' || t.status === 'partial');
-        draft.phase = allFinished ? 'close-out' : 'verify';
-        task.phase = 'verify';
-        events.push(makeEvent(draft, 'report_received', `Report received from ${task.agentName} (${report.status}).`, timestamp, {
-          taskId: task.id,
-          agentName: task.agentName,
-          phase: draft.phase,
-          payload: { id: task.id, status: task.status, progress: task.progress, reportBack: report },
-        }));
-      }
-    }
-    return events;
-  }
-
-  if (questions.length > 0) {
-    if (task) {
-      task.status = 'blocked';
-      task.phase = 'questions';
-      task.blockedQuestion = questions[0];
-      touchTaskElapsed(task, timestamp);
-    }
-    draft.phase = 'questions';
-    events.push(makeEvent(draft, 'question_raised', `Questions raised: ${questions[0]}`, timestamp, {
-      taskId: task?.id,
-      agentName: task?.agentName,
-      phase: 'questions',
-      ...(task ? { payload: { id: task.id, status: 'blocked', blockedQuestion: task.blockedQuestion } } : {}),
-    }));
-    return events;
-  }
-
-  if (task && (options.fromParent || isCorrectiveFeedback(text)) && isCorrectiveFeedback(text)) {
-    task.round += 1;
-    task.completedAt = null;
-    touchTaskElapsed(task, timestamp);
-    const snippet = redactText(text.replace(/\s+/g, ' ').trim(), LIMITS.blockedQuestion, { homeDir });
-    if (task.round >= 2) {
-      task.escalated = true;
-      task.status = 'blocked';
-      task.phase = 'questions';
-      task.blockedQuestion = snippet || `Escalated after send-back round ${task.round}.`;
-      draft.phase = 'questions';
-    } else {
-      task.status = 'working';
-      task.phase = 'delegate';
-      task.progress = Math.min(task.progress, 60);
-      task.blockedQuestion = undefined;
-      draft.phase = 'delegate';
-    }
-    events.push(makeEvent(
-      draft,
-      'send_back',
-      task.escalated
-        ? `Escalated ${task.agentName} after round ${task.round} send-back.`
-        : `Sent back ${task.agentName} (round ${task.round}).`,
-      timestamp,
-      {
-        taskId: task.id,
-        agentName: task.agentName,
-        phase: task.phase,
-        payload: {
-          id: task.id,
-          status: task.status,
-          round: task.round,
-          escalated: task.escalated,
-          ...(task.blockedQuestion ? { blockedQuestion: task.blockedQuestion } : {}),
-        },
-      },
-    ));
-    return events;
-  }
-
-  return events;
+/** Applies an agent's message to its task. */
+function receiveMessage(draft, task, text, ctx) {
+  if (parseReport(text, ctx.timestamp, ctx.homeDir)) return completeTask(draft, task, { text, ...ctx });
+  // A follow-up note from an agent that already reported changes nothing.
+  return isRunning(task) ? markReturning(task, ctx) : [];
 }
 
-/**
- * Extracts tool calls from an Antigravity JSONL record (supports both nested
- * `tool_calls` arrays and single `{ name/tool, args/input }` records).
- */
+function sendMessage(draft, args, ctx) {
+  const text = firstString(args.Message, args.message, args.content);
+  const recipient = firstString(args.Recipient, args.recipient, args.to);
+  if (/^(?:parent|main|chief-of-staff)$/i.test(recipient)) {
+    const sender = firstString(args.Sender, args.sender);
+    const task = draft.taskByAgentId.get(sender) ?? draft.tasks[draft.tasks.length - 1];
+    return task ? receiveMessage(draft, task, text, ctx) : [];
+  }
+  const task = draft.taskByAgentId.get(recipient);
+  if (!task) return []; // Not an agent of this session, so nothing here changes.
+  // A message to an agent that is still working joins its current round.
+  if (!isRunning(task)) return reopenTask(draft, task, ctx);
+  touchTask(task, ctx.timestamp);
+  return [];
+}
+
+function applyToolCall(draft, call, ctx) {
+  const name = String(call?.name || call?.tool || '').trim();
+  const args = decodeArgs(call);
+  noteAntigravityPaths(draft.project, args, ctx.homeDir);
+
+  switch (name) {
+    case 'update_steps':
+      draft.planSeen = true; // The session's own checklist. It says nothing about any one agent's progress.
+      return [];
+    case 'define_subagent':
+      return defineAgent(draft, args, ctx);
+    case 'invoke_subagent':
+      return invokeAgent(draft, args, ctx);
+    case 'send_message':
+      return sendMessage(draft, args, ctx);
+    case 'ask_question':
+      draft.asked = readQuestions(args);
+      return raiseQuestions(draft, draft.asked, ctx);
+    default:
+      return [];
+  }
+}
+
+/** Supports `tool_calls` arrays, a single `tool_call`, and bare `{ name, args }` records. */
 function extractToolCalls(record) {
-  const calls = [];
-  if (Array.isArray(record.tool_calls)) {
-    for (const tc of record.tool_calls) {
-      if (tc && typeof tc === 'object') calls.push(tc);
-    }
-  }
-  if (record.tool_call && typeof record.tool_call === 'object') {
-    calls.push(record.tool_call);
-  }
-  if (calls.length === 0 && (typeof record.name === 'string' || typeof record.tool === 'string')) {
-    calls.push(record);
-  }
+  const calls = Array.isArray(record.tool_calls) ? record.tool_calls.filter((tc) => tc && typeof tc === 'object') : [];
+  if (record.tool_call && typeof record.tool_call === 'object') calls.push(record.tool_call);
+  if (calls.length === 0 && (typeof record.name === 'string' || typeof record.tool === 'string')) calls.push(record);
   return calls;
 }
 
-function captureAgentIdFromResult(draft, content) {
-  if (!draft.lastInvokedTaskId) return;
-  const task = draft.taskById.get(draft.lastInvokedTaskId);
-  if (!task) return;
-  const text = typeof content === 'string' ? content : '';
-  const match = text.match(/(?:conversation[_\s-]?id|agent[_\s-]?id|id)\s*[:=]\s*["']?([a-f0-9-]{8,36})["']?/i);
-  if (match && match[1]) {
-    const newId = match[1];
-    draft.taskByAgentId.delete(task.agentId);
-    task.agentId = newId;
-    draft.taskByAgentId.set(newId, task);
+// ---------------------------------------------------------------------------
+// Tool results and messages
+// ---------------------------------------------------------------------------
+
+function applyToolResult(draft, content, status, ctx) {
+  if (draft.launching.length > 0) {
+    // Results come back in the order of the calls, so the oldest launch without an id gets the next one.
+    const created = /subagent/i.test(content.slice(0, 400))
+      && content.match(/"?(?:conversation[_\s-]?id|agent[_\s-]?id)"?\s*[:=]\s*["']?([a-zA-Z0-9-]{8,64})/i);
+    if (created) {
+      const task = draft.launching.shift();
+      bindAgentId(draft, task, created[1]);
+      return [];
+    }
+    if (status === 'ERROR' || status === 'CANCELED') draft.launchErrors += 1;
+  }
+  if (draft.asked.length > 0 && draft.openQuestion) {
+    const answers = [];
+    for (const match of content.matchAll(/^A(\d+):\s*(.*)$/gm)) answers[Number(match[1]) - 1] = match[2];
+    if (answers.length > 0 || status === 'CANCELED') {
+      const { asked } = draft;
+      draft.asked = [];
+      return answerQuestions(draft, asked, answers, ctx);
+    }
+  }
+  return [];
+}
+
+/** The next model turn proves every launch of the last one has been answered. */
+function settleLaunches(draft, ctx) {
+  const events = [];
+  if (draft.launchErrors > 0) {
+    for (const task of draft.launching) {
+      events.push(...failTask(draft, task, { reason: 'The agent could not be started.', ...ctx }));
+    }
+  }
+  draft.launching = [];
+  draft.launchErrors = 0;
+  return events;
+}
+
+function applySystemMessage(draft, content, ctx) {
+  const sender = content.match(/\bsender=([a-zA-Z0-9_/-]+)/)?.[1];
+  if (!draft.sawFirstMessage && sender) draft.parentConversationId = sender.split('/')[0];
+  draft.sawFirstMessage = true;
+
+  const body = (content.match(/\bcontent=([\s\S]*?)(?:\s*<\/SYSTEM_MESSAGE>|$)/)?.[1] ?? content)
+    .replace(/\S*\s*<truncated \d+ bytes>\s*\S*/g, '\n'); // Drop the half words on both sides of the cut.
+  if (draft.parentConversationId && !draft.prompt) {
+    notePrompt(draft, body, ctx.homeDir); // An agent's own conversation starts with its brief.
+    return [];
+  }
+  // "sender=<id>/task-47" is a background command, not an agent.
+  const task = sender && draft.taskByAgentId.get(sender);
+  return task ? receiveMessage(draft, task, body, ctx) : [];
+}
+
+/** Applies one line of an Antigravity transcript. Unknown shapes are ignored. */
+export function applyAntigravityRecord(draft, record, options = {}) {
+  if (!record || typeof record !== 'object') return [];
+  draft.launching ??= [];
+  draft.launchErrors ??= 0;
+  draft.asked ??= [];
+
+  const timestamp = extractTimestamp(record, draft.updatedAt);
+  noteTimestamp(draft, timestamp);
+  const ctx = { timestamp, homeDir: options.homeDir };
+  const type = String(record.type || record.role || '').toUpperCase();
+  const content = typeof record.content === 'string' ? record.content.slice(0, MAX_TEXT_CHARS) : '';
+  const calls = extractToolCalls(record);
+  const events = [];
+
+  if (type === 'USER_INPUT' || type === 'USER') {
+    draft.sawFirstMessage = true;
+    draft.turnOpen = true;
+    draft.openQuestion = false;
+    draft.asked = [];
+    notePrompt(draft, content.match(/<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)?.[1] ?? content, ctx.homeDir);
+  } else if (type === 'SYSTEM_MESSAGE') {
+    draft.turnOpen = true;
+    events.push(...applySystemMessage(draft, content, ctx));
+  } else if (type === 'GENERIC' || type === 'TOOL_RESULT') {
+    events.push(...applyToolResult(draft, content, String(record.status || '').toUpperCase(), ctx));
+  } else if (type === 'PLANNER_RESPONSE') {
+    events.push(...settleLaunches(draft, ctx));
+    draft.turnOpen = calls.length > 0; // The model answers without a tool call when its turn is over.
+  }
+
+  for (const call of calls) events.push(...applyToolCall(draft, call, ctx));
+  return finishRecord(draft, events, timestamp);
+}
+
+/**
+ * Uses an agent's own conversation to settle what its parent's log leaves open:
+ * when it last did something, and whether a free-text message was its last.
+ */
+export function syncWithAgentLogs(draft, findConversation, options = {}) {
+  const events = [];
+  let latestMs = 0;
+  for (const task of draft.tasks.filter(isRunning)) {
+    const agent = findConversation(task.agentId);
+    if (agent) {
+      task.run.activityMs = Math.max(task.run.activityMs, Date.parse(agent.updatedAt) || 0);
+      latestMs = Math.max(latestMs, task.run.activityMs);
+    }
+    if (task.status === 'returning' && (!agent || !agent.turnOpen)) {
+      events.push(...completeTask(draft, task, { timestamp: task.updatedAt, homeDir: options.homeDir }));
+    }
+  }
+  return { events: finishRecord(draft, events, draft.updatedAt), latestMs };
+}
+
+/** Reads the start of a transcript to see whether it mentions the watched repo's path. */
+async function mentionsPath(filePath, roots) {
+  let handle;
+  try {
+    handle = await fs.open(filePath, 'r');
+    const buffer = Buffer.alloc(PEEK_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, PEEK_BYTES, 0);
+    const text = buffer.toString('utf8', 0, bytesRead);
+    return roots.some((root) => text.includes(`${root}/`) || text.includes(`${root}"`) || text.includes(`${root} `));
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
-export function applyAntigravityRecord(draft, record, options = {}) {
-  const homeDir = options.homeDir;
-  const timestamp = extractTimestamp(record, draft.updatedAt);
-  const events = [];
-
-  updateDraftTimestamps(draft, timestamp);
-
-  // Capture initial prompt from user or first system message.
-  if (typeof record.content === 'string' && record.content.trim()) {
-    const recType = String(record.type || record.role || '').toUpperCase();
-    if (!draft.prompt && (recType === 'USER_INPUT' || recType === 'USER' || recType === 'SYSTEM_MESSAGE')) {
-      const cleaned = cleanUserPrompt(record.content);
-      if (cleaned) {
-        draft.prompt = redactText(cleaned, LIMITS.prompt, { homeDir });
-        draft.label = inferLabel(draft.prompt, draft.id);
-      }
+/** A transcript doesn't name its project up front, so check older ones a few at a time and remember the answer. */
+async function findOlderWatched(older, { watchedRoots = [], peekCache }) {
+  if (watchedRoots.length === 0 || !peekCache) return [];
+  const found = [];
+  let peeks = 0;
+  for (const item of older.slice(0, MAX_OLDER_CHECKED)) {
+    if (found.length >= MAX_OLDER_WATCHED) break;
+    if (!peekCache.has(item.filePath)) {
+      if (peeks >= MAX_PEEKS_PER_TICK) break;
+      peeks += 1;
+      peekCache.set(item.filePath, await mentionsPath(item.filePath, watchedRoots));
     }
-
-    if (recType === 'GENERIC' || recType === 'TOOL_RESULT') {
-      captureAgentIdFromResult(draft, record.content);
-    }
-
-    if (recType === 'SYSTEM_MESSAGE' && (/REPORT\s+BACK/i.test(record.content) || /(?:^|\n)\s*(?:\*\*)?QUESTIONS(?:\*\*)?\s*:/i.test(record.content))) {
-      const senderId = extractSenderId(record.content);
-      events.push(...applyMessageTextToDraft(draft, record.content, timestamp, { homeDir, senderId }));
-    }
+    if (peekCache.get(item.filePath)) found.push(item);
   }
-
-  const toolCalls = extractToolCalls(record);
-  for (const tc of toolCalls) {
-    events.push(...applyToolCallToDraft(draft, tc, timestamp, { homeDir }));
-  }
-
-  return events;
+  return found;
 }
 
 /**
@@ -832,7 +531,10 @@ export async function discoverAntigravityTranscripts(options = {}) {
   }
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const top = candidates.slice(0, MAX_ANTIGRAVITY_DIRS);
+  const top = [
+    ...candidates.slice(0, MAX_ANTIGRAVITY_DIRS),
+    ...await findOlderWatched(candidates.slice(MAX_ANTIGRAVITY_DIRS), options),
+  ];
 
   // Guard against rare 8-char prefix collisions.
   const seen = new Set();

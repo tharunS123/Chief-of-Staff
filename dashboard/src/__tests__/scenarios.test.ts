@@ -44,6 +44,10 @@ describe('demo scenarios invariants', () => {
         // Counts formula must match Section 3 verbatim.
         expect(snap.counts).toEqual(computeTaskCounts(snap.tasks));
 
+        // The five counters account for every task, so nothing can go missing between them.
+        const total = Object.values(snap.counts).reduce((sum, count) => sum + count, 0);
+        expect(total).toBe(snap.tasks.length);
+
         // Events capped at 100 with strictly increasing seq.
         expect(snap.recentEvents.length).toBeLessThanOrEqual(100);
         for (let i = 1; i < snap.recentEvents.length; i += 1) {

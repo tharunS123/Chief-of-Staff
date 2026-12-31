@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { Html } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
-import { getAgentAccentHex, STATUS_STYLES, shortAgentLabel } from '../lib/palette';
-import { HEX_RADIUS, getSectorWorldPosition } from './hexMath';
+import { getAgentAccentHex, STATUS_STYLES } from '../lib/palette';
+import { HEX_RADIUS } from './hexMath';
+import type { GroundPoint } from './placement';
 import type { ColonyTextureSet } from './textures';
 import type { AgentSpec, TaskNode } from '../types/mission';
 
 interface SectorModuleProps {
   agent: AgentSpec;
+  place: GroundPoint;
   task: TaskNode | null;
   isSelected: boolean;
   reducedMotion: boolean;
@@ -525,6 +526,7 @@ function SectorPropsGeometry({
 
 export function SectorModule({
   agent,
+  place,
   task,
   isSelected,
   reducedMotion,
@@ -535,7 +537,6 @@ export function SectorModule({
   const beaconRef = useRef<THREE.Mesh>(null);
   const scanRingRef = useRef<THREE.Mesh>(null);
 
-  const worldPos = useMemo(() => getSectorWorldPosition(agent.sectorIndex), [agent.sectorIndex]);
   const accentHex = getAgentAccentHex(agent);
   const status = task?.status ?? null;
   const statusStyle = status ? STATUS_STYLES[status] : null;
@@ -606,8 +607,9 @@ export function SectorModule({
 
   return (
     <group
-      position={worldPos}
+      position={[place.x, 0, place.z]}
       onClick={(e) => {
+        if (e.delta > 4) return;
         e.stopPropagation();
         onSelect(agent.name, task?.id ?? null);
       }}
@@ -665,16 +667,6 @@ export function SectorModule({
               depthWrite={false}
             />
           </mesh>
-          <Html
-            position={[0, 3.35, 0]}
-            center
-            distanceFactor={15}
-            style={{ pointerEvents: 'none', userSelect: 'none' }}
-          >
-            <div className="animate-beacon whitespace-nowrap rounded-md border border-amber-300/80 bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold tracking-wider text-slate-950 shadow-lg">
-              ? QUESTIONS
-            </div>
-          </Html>
         </group>
       )}
 
@@ -715,28 +707,6 @@ export function SectorModule({
           ))}
         </group>
       )}
-
-      {/* Sector crisp floating label */}
-      <Html
-        position={[0, 2.38, 0]}
-        center
-        distanceFactor={16}
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        <div
-          className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-md backdrop-blur-sm transition ${
-            isSelected
-              ? 'border-white/60 bg-[#121822]/95 text-white'
-              : 'border-slate-600/50 bg-[#0d1117]/82 text-slate-200'
-          }`}
-        >
-          <span
-            className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle"
-            style={{ backgroundColor: accentHex }}
-          />
-          {shortAgentLabel(agent.name)}
-        </div>
-      </Html>
     </group>
   );
 }

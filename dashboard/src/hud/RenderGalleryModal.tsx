@@ -1,164 +1,153 @@
-import { useCallback, useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Crosshair, Images, X } from 'lucide-react';
-import { ALL_RENDERS, type RenderAsset } from '../lib/renders';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { shortAgentLabel } from '../lib/palette';
+import { ALL_RENDERS, CHIEF_OF_STAFF_RENDER, type RenderAsset } from '../lib/renders';
+import { inertProps, trapTab } from './keyboard';
+import { IconButton, PRIMARY_BUTTON, QUIET_BUTTON } from './ui';
 
 interface RenderGalleryModalProps {
   open: boolean;
+  /** Agents with a task in this session. Only these, and the hub, can be shown in the colony. */
+  agentsWithTasks?: ReadonlySet<string>;
   onClose: () => void;
   onFocusAgent: (agentName: string) => void;
+  /** Speaks through the app's live region. */
+  onAnnounce?: (message: string) => void;
 }
 
-export function RenderGalleryModal({
-  open,
+const NO_AGENTS: ReadonlySet<string> = new Set();
+const HUB_NAME = CHIEF_OF_STAFF_RENDER.agentName!;
+const AGENT_BUILDINGS = ALL_RENDERS.filter(
+  (asset) => asset.isBuilding && asset.agentName !== HUB_NAME,
+).length;
+
+function getSubtitle(asset: RenderAsset): string {
+  return asset.agentName
+    ? shortAgentLabel(asset.agentName)
+    : 'Carries work between the hub and each building';
+}
+
+export function RenderGalleryModal(props: RenderGalleryModalProps) {
+  return props.open ? <Gallery {...props} /> : null;
+}
+
+function Gallery({
+  agentsWithTasks = NO_AGENTS,
   onClose,
   onFocusAgent,
+  onAnnounce,
 }: RenderGalleryModalProps) {
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
-
-  const activeAsset: RenderAsset | null =
-    activeIndex !== null ? ALL_RENDERS[activeIndex] ?? null : null;
-
-  const stepLightbox = useCallback((delta: number) => {
-    setActiveIndex((prev) => {
-      if (prev === null) return null;
-      return (prev + delta + ALL_RENDERS.length) % ALL_RENDERS.length;
-    });
-  }, []);
+  const [enlargedIndex, setEnlargedIndex] = useState<number | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const enlargedRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const enlarged = enlargedIndex === null ? null : ALL_RENDERS[enlargedIndex] ?? null;
+  const isEnlarged = enlarged !== null;
 
   useEffect(() => {
-    if (!open) {
-      setActiveIndex(null);
-      return;
-    }
+    closeRef.current?.focus();
+  }, []);
 
+  const step = useCallback(
+    (delta: number) => {
+      if (enlargedIndex === null) return;
+      const next = (enlargedIndex + delta + ALL_RENDERS.length) % ALL_RENDERS.length;
+      setEnlargedIndex(next);
+      onAnnounce?.(`${ALL_RENDERS[next]!.title}, ${next + 1} of ${ALL_RENDERS.length}`);
+    },
+    [enlargedIndex, onAnnounce],
+  );
+
+  // Focus goes back to the card of the image that was showing, not the one first opened.
+  const closeEnlarged = useCallback(() => {
+    const asset = enlargedIndex === null ? undefined : ALL_RENDERS[enlargedIndex];
+    setEnlargedIndex(null);
+    window.requestAnimationFrame(() => {
+      panelRef.current
+        ?.querySelector<HTMLElement>(`[data-render-id="${asset?.id}"]`)
+        ?.focus();
+    });
+  }, [enlargedIndex]);
+
+  // Capture phase: the gallery is on top of everything, so it gets Esc and the arrows first.
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.stopPropagation();
-        if (activeIndex !== null) {
-          setActiveIndex(null);
-        } else {
-          onClose();
-        }
-        return;
-      }
-
-      if (activeIndex !== null) {
-        if (event.key === 'ArrowRight') {
-          event.preventDefault();
-          stepLightbox(1);
-        } else if (event.key === 'ArrowLeft') {
-          event.preventDefault();
-          stepLightbox(-1);
-        }
+        if (isEnlarged) closeEnlarged();
+        else onClose();
+      } else if (isEnlarged && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
+        event.preventDefault();
+        step(event.key === 'ArrowRight' ? 1 : -1);
+      } else {
+        const root = isEnlarged ? enlargedRef.current : panelRef.current;
+        if (root) trapTab(event, root);
       }
     };
-
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, activeIndex, onClose, stepLightbox]);
+  }, [isEnlarged, closeEnlarged, onClose, step]);
 
-  if (!open) return null;
+  const canShow = (asset: RenderAsset): boolean =>
+    asset.agentName !== null && (asset.agentName === HUB_NAME || agentsWithTasks.has(asset.agentName));
+
+  // Close first: whoever shows the agent decides where focus goes next.
+  const show = (asset: RenderAsset) => {
+    onClose();
+    onFocusAgent(asset.agentName!);
+  };
 
   return (
     <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Colony 3D Render Gallery"
-      className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-[#090d14]/80 p-4 backdrop-blur-md"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          if (activeIndex !== null) setActiveIndex(null);
-          else onClose();
-        }
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 md:p-6"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#101620]/95 shadow-glass">
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-white/10 px-5 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-purple-500/30 to-orange-500/30 text-orange-200 ring-1 ring-white/15">
-              <Images className="h-4 w-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Colony Concept Renders
-              </h2>
-              <p className="text-[11px] text-slate-400">
-                {ALL_RENDERS.length} verified 3D assets — Hub, Worker Bot & 8 Specialist Sectors
-              </p>
-            </div>
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="gallery-title"
+        {...inertProps(isEnlarged)}
+        className="flex max-h-full w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-hud-line-strong bg-hud-panel shadow-popover"
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-hud-line px-4 py-3 md:px-5">
+          <div>
+            <h2 id="gallery-title" className="text-base font-semibold text-white">
+              Colony gallery
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-300">
+              The Chief of Staff hub, the bot and the {AGENT_BUILDINGS} agent buildings.
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close render gallery"
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <IconButton ref={closeRef} label="Close gallery" onClick={onClose}>
+            <X aria-hidden="true" className="h-5 w-5" />
+          </IconButton>
         </div>
 
-        {/* Grid */}
-        <div className="colony-scroll grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 sm:grid-cols-2 lg:grid-cols-3">
-          {ALL_RENDERS.map((asset, idx) => (
+        <div className="colony-scroll grid min-h-0 flex-1 auto-rows-max grid-cols-1 gap-4 overflow-y-auto p-4 min-[640px]:grid-cols-2 min-[1024px]:grid-cols-3 md:p-5">
+          {ALL_RENDERS.map((asset, index) => (
             <article
               key={asset.id}
-              className="group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0d121b] transition hover:-translate-y-0.5 hover:border-white/25"
-              style={{ boxShadow: `inset 0 1px 0 ${asset.accentHex}33` }}
+              className="overflow-hidden rounded-xl border border-hud-line bg-hud-raised"
             >
               <button
                 type="button"
-                onClick={() => setActiveIndex(idx)}
+                data-render-id={asset.id}
                 aria-label={`Enlarge ${asset.title}`}
-                className="relative aspect-square w-full overflow-hidden bg-[#181e28] text-left"
+                onClick={() => setEnlargedIndex(index)}
+                className="block w-full bg-hud-sunken outline-offset-[-2px] transition hover:bg-hud-panel"
               >
-                <img
-                  src={asset.src}
-                  alt={asset.alt}
-                  loading="lazy"
-                  className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                />
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-[#0d121b] via-[#0d121b]/45 to-transparent" />
-                <span
-                  className="absolute left-2.5 top-2.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-md"
-                  style={{
-                    borderColor: `${asset.accentHex}70`,
-                    backgroundColor: 'rgba(13, 18, 27, 0.78)',
-                    color: '#f8fafc',
-                  }}
-                >
-                  {asset.category}
-                </span>
+                <RenderImage src={asset.cutoutUrl} alt={asset.alt} className="aspect-[4/3] w-full p-4" />
               </button>
-
-              <div className="flex flex-1 items-center justify-between gap-2 p-3">
+              <div className="flex min-h-[72px] flex-wrap items-center justify-between gap-x-3 gap-y-2 p-3">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: asset.accentHex }}
-                    />
-                    <h3 className="truncate text-xs font-semibold text-white">
-                      {asset.title}
-                    </h3>
-                  </div>
-                  <p className="mt-0.5 truncate text-[10px] text-slate-400">
-                    {asset.subtitle}
-                  </p>
+                  <h3 className="text-[13px] font-semibold text-white">{asset.title}</h3>
+                  <p className="mt-0.5 text-xs text-slate-300">{getSubtitle(asset)}</p>
                 </div>
-
-                {asset.isBuilding && asset.agentName && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onFocusAgent(asset.agentName!);
-                      onClose();
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:border-orange-400/50 hover:bg-orange-500/20 hover:text-orange-100"
-                  >
-                    <Crosshair className="h-3 w-3" />
-                    Focus in Colony
-                  </button>
+                {asset.agentName && (
+                  <ShowInColony canShow={canShow(asset)} onShow={() => show(asset)} />
                 )}
               </div>
             </article>
@@ -166,90 +155,124 @@ export function RenderGalleryModal({
         </div>
       </div>
 
-      {/* Lightbox View */}
-      {activeAsset && activeIndex !== null && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Lightbox: ${activeAsset.title}`}
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-[#06090e]/92 p-4 backdrop-blur-lg"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setActiveIndex(null);
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => stepLightbox(-1)}
-            aria-label="Previous render"
-            className="absolute left-4 top-1/2 -translate-y-1/2 rounded-full border border-white/20 bg-[#121822]/90 p-2.5 text-slate-100 shadow-lg transition hover:bg-white/15"
-          >
-            <ChevronLeft className="h-5 w-5" />
-          </button>
-
-          <div className="relative flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/20 bg-[#101620] shadow-glass">
-            <button
-              type="button"
-              onClick={() => setActiveIndex(null)}
-              aria-label="Close lightbox"
-              className="absolute right-3 top-3 z-10 rounded-full border border-white/15 bg-[#0d1117]/80 p-1.5 text-slate-200 backdrop-blur-md transition hover:bg-white/15"
-            >
-              <X className="h-4 w-4" />
-            </button>
-
-            <div className="relative flex items-center justify-center bg-[#181e28]">
-              <img
-                src={activeAsset.src}
-                alt={activeAsset.alt}
-                className="max-h-[68vh] w-full object-contain"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 px-5 py-3.5">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className="h-2.5 w-2.5 rounded-full"
-                    style={{ backgroundColor: activeAsset.accentHex }}
-                  />
-                  <h3 className="text-sm font-semibold text-white">
-                    {activeAsset.title}
-                  </h3>
-                  <span className="rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
-                    {activeAsset.category}
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-slate-400">
-                  {activeAsset.subtitle} · {activeIndex + 1} / {ALL_RENDERS.length}
-                </p>
-              </div>
-
-              {activeAsset.isBuilding && activeAsset.agentName && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onFocusAgent(activeAsset.agentName!);
-                    setActiveIndex(null);
-                    onClose();
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-semibold text-white shadow transition hover:bg-orange-400"
-                >
-                  <Crosshair className="h-3.5 w-3.5" />
-                  Focus in Colony
-                </button>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => stepLightbox(1)}
-            aria-label="Next render"
-            className="absolute right-4 top-1/2 -translate-y-1/2 rounded-full border border-white/20 bg-[#121822]/90 p-2.5 text-slate-100 shadow-lg transition hover:bg-white/15"
-          >
-            <ChevronRight className="h-5 w-5" />
-          </button>
-        </div>
+      {enlarged && enlargedIndex !== null && (
+        <EnlargedImage
+          rootRef={enlargedRef}
+          asset={enlarged}
+          position={`${enlargedIndex + 1} of ${ALL_RENDERS.length}`}
+          canShow={canShow(enlarged)}
+          onShow={() => show(enlarged)}
+          onStep={step}
+          onClose={closeEnlarged}
+        />
       )}
     </div>
+  );
+}
+
+function EnlargedImage({
+  rootRef,
+  asset,
+  position,
+  canShow,
+  onShow,
+  onStep,
+  onClose,
+}: {
+  rootRef: React.RefObject<HTMLDivElement>;
+  asset: RenderAsset;
+  position: string;
+  canShow: boolean;
+  onShow: () => void;
+  onStep: (delta: number) => void;
+  onClose: () => void;
+}) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    closeRef.current?.focus();
+  }, []);
+
+  return (
+    <div
+      ref={rootRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={asset.title}
+      className="fixed inset-0 z-10 flex items-center justify-center bg-black/80 p-3 md:p-6"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-hud-line-strong bg-hud-panel shadow-popover">
+        <div className="flex items-center justify-between gap-2 border-b border-hud-line px-4 py-2">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-white">{asset.title}</h3>
+            <p className="text-xs text-slate-300">{getSubtitle(asset)}</p>
+          </div>
+          <IconButton ref={closeRef} label="Close image" onClick={onClose}>
+            <X aria-hidden="true" className="h-5 w-5" />
+          </IconButton>
+        </div>
+        <RenderImage
+          key={asset.id}
+          src={asset.src}
+          alt={asset.alt}
+          className="aspect-square max-h-[68vh] min-h-0 w-full bg-hud-sunken"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hud-line px-4 py-2.5">
+          <div className="flex items-center gap-1">
+            <IconButton label="Previous image" onClick={() => onStep(-1)}>
+              <ChevronLeft aria-hidden="true" className="h-5 w-5" />
+            </IconButton>
+            <span className="min-w-14 text-center text-xs tabular-nums text-slate-300">{position}</span>
+            <IconButton label="Next image" onClick={() => onStep(1)}>
+              <ChevronRight aria-hidden="true" className="h-5 w-5" />
+            </IconButton>
+          </div>
+          {asset.agentName && <ShowInColony canShow={canShow} onShow={onShow} isPrimary />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ShowInColony({
+  canShow,
+  onShow,
+  isPrimary = false,
+}: {
+  canShow: boolean;
+  onShow: () => void;
+  isPrimary?: boolean;
+}) {
+  if (!canShow) return <p className="text-xs text-slate-400">No task in this session</p>;
+  return (
+    <button
+      type="button"
+      onClick={onShow}
+      className={`${isPrimary ? PRIMARY_BUTTON : QUIET_BUTTON} h-9 whitespace-nowrap px-3 text-xs`}
+    >
+      Show in colony
+    </button>
+  );
+}
+
+/** Whole subject, never cropped. Same size while loading and when the file is missing. */
+function RenderImage({ src, alt, className }: { src: string; alt: string; className: string }) {
+  const [hasFailed, setHasFailed] = useState(false);
+  return (
+    <span className={`flex items-center justify-center ${className}`}>
+      {hasFailed ? (
+        <span className="text-xs text-slate-300">Couldn&apos;t load this image.</span>
+      ) : (
+        <img
+          src={src}
+          alt={alt}
+          loading="lazy"
+          onError={() => setHasFailed(true)}
+          className="max-h-full max-w-full object-contain"
+        />
+      )}
+    </span>
   );
 }

@@ -14,16 +14,18 @@
     color: #f1f5f9;
   }
 
-  button:focus-visible,
-  a:focus-visible,
-  select:focus-visible,
-  input:focus-visible {
-    outline: 2px solid #f97316;
+  :focus-visible {
+    outline: 2px solid #fb923c;
     outline-offset: 2px;
+  }
+
+  select option {
+    background-color: #1c2433;
+    color: #f1f5f9;
   }
 }
 
-/* Subtle glass scrollbar for sidebar & inspector */
+/* Slim scrollbar for the HUD's scrolling regions */
 .colony-scroll {
   scrollbar-width: thin;
   scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
@@ -50,10 +52,15 @@
 input[type='range'].scrubber {
   -webkit-appearance: none;
   appearance: none;
+  display: block;
   height: 5px;
   border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(148, 163, 184, 0.4);
   cursor: pointer;
+}
+
+input[type='range'].scrubber:focus-visible {
+  outline-offset: 7px;
 }
 
 input[type='range'].scrubber::-webkit-slider-thumb {

@@ -3,7 +3,6 @@ import * as THREE from 'three';
 export interface ColonyTextureSet {
   ceramic: THREE.CanvasTexture;
   basalt: THREE.CanvasTexture;
-  ochreTerrain: THREE.CanvasTexture;
   solarPanel: THREE.CanvasTexture;
   dispose: () => void;
 }
@@ -127,61 +126,64 @@ function createBasaltTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Deterministic 2D hash for smooth organic multi-scale Mars dust noise (zero stripes!).
+ * Deterministic 2D hash in 0..1.
  */
 function hash2(x: number, y: number): number {
   const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
   return s - Math.floor(s);
 }
 
-function createOchreTerrainTexture(): THREE.CanvasTexture {
-  const [canvas, ctx] = makeCanvas(512, 512);
-  if (ctx) {
-    // Rich warm base between #b0693c and #8f4f28
-    const baseGrad = ctx.createRadialGradient(256, 256, 24, 256, 256, 360);
-    baseGrad.addColorStop(0, '#b56e40');
-    baseGrad.addColorStop(0.65, '#a15d34');
-    baseGrad.addColorStop(1, '#8f4f28');
-    ctx.fillStyle = baseGrad;
-    ctx.fillRect(0, 0, 512, 512);
-
-    // Broad organic dust clouds (multi-scale soft radial blobs — tile-safe with wrap offsets)
-    for (let i = 0; i < 140; i += 1) {
-      const cx = hash2(i, 1) * 512;
-      const cy = hash2(i, 2) * 512;
-      const radius = 26 + hash2(i, 3) * 78;
-      const lighter = hash2(i, 4) > 0.45;
-      const color = lighter ? 'rgba(202, 130, 82, 0.11)' : 'rgba(112, 56, 24, 0.12)';
-
-      for (const ox of [-512, 0, 512]) {
-        for (const oy of [-512, 0, 512]) {
-          const px = cx + ox;
-          const py = cy + oy;
-          if (px + radius < 0 || px - radius > 512 || py + radius < 0 || py - radius > 512) continue;
-          const g = ctx.createRadialGradient(px, py, 2, px, py, radius);
-          g.addColorStop(0, color);
-          g.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = g;
-          ctx.beginPath();
-          ctx.arc(px, py, radius, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
-
-    // Fine scattered mineral grain & pebbles
-    for (let i = 0; i < 3800; i += 1) {
-      const x = hash2(i, 11) * 512;
-      const y = hash2(i, 17) * 512;
-      const sz = hash2(i, 23) > 0.85 ? 2.6 : 1.5;
-      const pick = i % 5;
-      if (pick === 0) ctx.fillStyle = 'rgba(228,166,118,0.22)';
-      else if (pick === 1 || pick === 2) ctx.fillStyle = 'rgba(98,47,20,0.22)';
-      else ctx.fillStyle = 'rgba(166,94,50,0.18)';
-      ctx.fillRect(x, y, sz, sz);
+/**
+ * Tiling dust for the ground: r = broad drifts, g = grain, b and a = slope for relief shading.
+ */
+export function createDustTexture(): THREE.DataTexture {
+  const size = 256;
+  const lattice = (cells: number, salt: number) => (x: number, y: number) => {
+    const u = (x / size) * cells;
+    const v = (y / size) * cells;
+    const x0 = Math.floor(u);
+    const y0 = Math.floor(v);
+    const fx = u - x0;
+    const fy = v - y0;
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const at = (i: number, j: number) => hash2((i % cells) + salt, (j % cells) + salt * 3.7);
+    const top = at(x0, y0) * (1 - sx) + at(x0 + 1, y0) * sx;
+    const bottom = at(x0, y0 + 1) * (1 - sx) + at(x0 + 1, y0 + 1) * sx;
+    return top * (1 - sy) + bottom * sy;
+  };
+  const octaves = [4, 8, 16, 32, 64].map((cells, i) => ({ noise: lattice(cells, i + 1), weight: 0.5 ** i }));
+  const total = octaves.reduce((sum, octave) => sum + octave.weight, 0);
+  const heights = new Float32Array(size * size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      heights[y * size + x] =
+        octaves.reduce((sum, octave) => sum + octave.noise(x, y) * octave.weight, 0) / total;
     }
   }
-  return configureRepeat(new THREE.CanvasTexture(canvas), 6, 6);
+
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const i = y * size + x;
+      const right = heights[y * size + ((x + 1) % size)]!;
+      const below = heights[((y + 1) % size) * size + x]!;
+      data[i * 4] = Math.max(0, Math.min(255, 128 + (heights[i]! - 0.5) * 520));
+      data[i * 4 + 1] = hash2(x + 0.5, y + 7.5) * 255;
+      data[i * 4 + 2] = Math.max(0, Math.min(255, 128 - (right - heights[i]!) * 2600));
+      data[i * 4 + 3] = Math.max(0, Math.min(255, 128 - (below - heights[i]!) * 2600));
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, size, size);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function createSolarPanelTexture(): THREE.CanvasTexture {
@@ -220,18 +222,15 @@ function createSolarPanelTexture(): THREE.CanvasTexture {
 export function createColonyTextureSet(): ColonyTextureSet {
   const ceramic = createCeramicTexture();
   const basalt = createBasaltTexture();
-  const ochreTerrain = createOchreTerrainTexture();
   const solarPanel = createSolarPanelTexture();
 
   return {
     ceramic,
     basalt,
-    ochreTerrain,
     solarPanel,
     dispose: () => {
       ceramic.dispose();
       basalt.dispose();
-      ochreTerrain.dispose();
       solarPanel.dispose();
     },
   };

@@ -1,172 +1,169 @@
-import { Box, Images, Layers, Sparkles, RotateCcw, Radio, PlaySquare, WifiOff, Loader2 } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { Box, Images, Layers, Loader2, PlaySquare, Radio, RotateCcw, Sparkles, WifiOff } from 'lucide-react';
 import type { ConnectionState } from '../lib/useMissionStore';
+import type { Breakpoint } from './layout';
+import { IconButton, PANEL } from './ui';
 
-export type ColonyViewMode = 'hybrid' | 'diorama' | '3d';
+/** '3d' is the rendered colony, 'mesh' the plain-shapes version of the same scene. */
+export type ColonyViewMode = '3d' | 'diorama' | 'mesh';
+
+const VIEWS: ReadonlyArray<{ id: ColonyViewMode; label: string; hint: string; Icon: typeof Box }> = [
+  { id: '3d', label: '3D', hint: 'Rendered buildings you can orbit', Icon: Sparkles },
+  { id: 'diorama', label: 'Diorama', hint: 'Flat 2D view', Icon: Layers },
+  { id: 'mesh', label: 'Mesh', hint: 'Plain 3D shapes', Icon: Box },
+];
+
+const PILLS: Record<ConnectionState, { label: string; Icon: typeof Box; className: string }> = {
+  demo: {
+    label: 'Demo Replay',
+    Icon: PlaySquare,
+    className: 'border-orange-400/40 bg-orange-500/15 text-orange-200',
+  },
+  live: {
+    label: 'Live Watcher',
+    Icon: Radio,
+    className: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
+  },
+  loading: {
+    label: 'Connecting',
+    Icon: Loader2,
+    className: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
+  },
+  offline: {
+    label: 'Offline',
+    Icon: WifiOff,
+    className: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
+  },
+  error: {
+    label: 'Error',
+    Icon: WifiOff,
+    className: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
+  },
+};
 
 interface TopBarProps {
+  breakpoint?: Breakpoint;
+  /** Leaves room for the full-height sidebar at wide widths. */
+  isBesideSidebar?: boolean;
   connectionState: ConnectionState;
-  repoName: string;
-  branch: string | null;
-  viewMode?: ColonyViewMode;
-  onChangeViewMode?: (mode: ColonyViewMode) => void;
+  viewMode: ColonyViewMode;
+  onChangeViewMode: (mode: ColonyViewMode) => void;
   onResetView: () => void;
-  onOpenGallery?: () => void;
+  onOpenGallery: () => void;
+  /** Shown at the right end while the sidebar is closed. */
+  statusButton?: ReactNode;
 }
 
 export function TopBar({
+  breakpoint = 'wide',
+  isBesideSidebar = false,
   connectionState,
-  repoName,
-  branch,
-  viewMode = 'hybrid',
+  viewMode,
   onChangeViewMode,
   onResetView,
   onOpenGallery,
+  statusButton,
 }: TopBarProps) {
-  const pill = (() => {
-    switch (connectionState) {
-      case 'live':
-        return {
-          icon: <Radio className="h-3 w-3 text-emerald-400" />,
-          label: 'Live Watcher',
-          cls: 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200',
-        };
-      case 'loading':
-        return {
-          icon: <Loader2 className="h-3 w-3 animate-spin text-sky-300" />,
-          label: 'Connecting',
-          cls: 'border-sky-400/35 bg-sky-500/15 text-sky-200',
-        };
-      case 'offline':
-        return {
-          icon: <WifiOff className="h-3 w-3 text-amber-300" />,
-          label: 'Offline / Stale',
-          cls: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
-        };
-      case 'error':
-        return {
-          icon: <WifiOff className="h-3 w-3 text-rose-300" />,
-          label: 'Watcher Error',
-          cls: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
-        };
-      case 'demo':
-      default:
-        return {
-          icon: <PlaySquare className="h-3 w-3 text-orange-300" />,
-          label: 'Demo Replay',
-          cls: 'border-orange-400/35 bg-orange-500/15 text-orange-200',
-        };
-    }
-  })();
+  const isPhone = breakpoint === 'phone';
+  const isWide = breakpoint === 'wide';
+  const pill = PILLS[connectionState];
+
+  const position = isPhone
+    ? 'left-3 right-3 top-3 h-11 gap-1 px-1.5'
+    : `left-4 top-4 h-[52px] gap-3 px-3 ${isBesideSidebar ? 'right-[392px]' : 'right-4'}`;
 
   return (
-    <header className="pointer-events-none fixed left-4 top-4 z-20 flex flex-wrap items-center gap-2">
-      <div className="pointer-events-auto flex items-center gap-3 rounded-2xl border border-white/10 bg-[#121822]/80 px-3.5 py-2 shadow-glass backdrop-blur-md">
-        <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-purple-500 to-orange-500 text-xs font-bold text-white shadow">
-          CS
-        </div>
-        <div>
-          <h1 className="text-sm font-semibold leading-tight tracking-tight text-white">
-            Chief of Staff
-          </h1>
-          <p className="text-[10px] font-medium uppercase tracking-[0.12em] text-slate-400">
-            Mission Control
-          </p>
-        </div>
-        <span className="h-6 w-px bg-white/10" aria-hidden="true" />
+    <header
+      className={`fixed z-20 flex items-center whitespace-nowrap rounded-xl ${PANEL} ${position}`}
+    >
+      {!isPhone && (
         <span
-          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${pill.cls}`}
+          aria-hidden="true"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-purple-600 to-orange-700 text-xs font-bold text-white"
         >
-          {pill.icon}
-          {pill.label}
+          CS
         </span>
+      )}
+      <h1 className={isWide ? 'text-sm font-semibold leading-tight text-white' : 'sr-only'}>
+        Chief of Staff
+        <span className="block text-[11px] font-medium text-slate-400">Mission Control</span>
+      </h1>
+
+      <span
+        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${pill.className}`}
+      >
+        <pill.Icon
+          aria-hidden="true"
+          className={`h-3 w-3 ${connectionState === 'loading' ? 'animate-spin' : ''}`}
+        />
+        {pill.label}
+      </span>
+
+      <div
+        role="group"
+        aria-label="Colony view"
+        className={`flex items-center gap-0.5 rounded-lg bg-hud-sunken ${isPhone ? 'ml-auto' : 'p-0.5'}`}
+      >
+        {VIEWS.map(({ id, label, hint, Icon }) => {
+          const isActive = viewMode === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={isActive}
+              aria-label={isPhone ? label : undefined}
+              title={isPhone ? `${label}: ${hint}` : hint}
+              onClick={() => onChangeViewMode(id)}
+              className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition ${
+                isPhone ? 'w-9' : 'px-3'
+              } ${isActive ? 'bg-orange-500 text-slate-950' : 'text-slate-300 hover:bg-hud-raised hover:text-white'}`}
+            >
+              <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+              {!isPhone && label}
+            </button>
+          );
+        })}
       </div>
 
-      {onChangeViewMode && (
-        <div
-          role="group"
-          aria-label="Colony view mode"
-          className="pointer-events-auto inline-flex items-center gap-0.5 rounded-xl border border-white/12 bg-[#121822]/80 p-1 shadow-glass backdrop-blur-md"
-        >
-          <button
-            type="button"
-            onClick={() => onChangeViewMode('hybrid')}
-            aria-pressed={viewMode === 'hybrid'}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              viewMode === 'hybrid'
-                ? 'bg-orange-500 text-white shadow'
-                : 'text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            Hybrid
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeViewMode('diorama')}
-            aria-pressed={viewMode === 'diorama'}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              viewMode === 'diorama'
-                ? 'bg-orange-500 text-white shadow'
-                : 'text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            Diorama
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeViewMode('3d')}
-            aria-pressed={viewMode === '3d'}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              viewMode === '3d'
-                ? 'bg-orange-500 text-white shadow'
-                : 'text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <Box className="h-3.5 w-3.5" />
-            3D
-          </button>
-        </div>
-      )}
-
-      <button
-        type="button"
-        onClick={onResetView}
-        aria-label="Reset camera view"
-        className="pointer-events-auto inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#121822]/75 px-3 py-2 text-xs font-medium text-slate-200 shadow-glass backdrop-blur-md transition hover:border-white/25 hover:bg-[#1a2230]/90 hover:text-white"
-      >
-        <RotateCcw className="h-3.5 w-3.5 text-slate-300" />
-        Reset View
-      </button>
-
-      {onOpenGallery && (
-        <button
-          type="button"
-          onClick={onOpenGallery}
-          aria-label="Open 3D render gallery"
-          className="pointer-events-auto inline-flex items-center gap-1.5 rounded-xl border border-purple-400/25 bg-[#121822]/78 px-3 py-2 text-xs font-medium text-purple-100 shadow-glass backdrop-blur-md transition hover:border-purple-400/50 hover:bg-purple-500/20 hover:text-white"
-        >
-          <Images className="h-3.5 w-3.5 text-purple-300" />
-          Renders
-        </button>
-      )}
-
-      <div className="pointer-events-none hidden items-center gap-2 rounded-xl border border-white/10 bg-[#121822]/60 px-2.5 py-1.5 text-[11px] text-slate-300 backdrop-blur-sm lg:flex">
-        <span className="font-mono text-slate-400">{repoName}</span>
-        {branch && (
+      <div className={`flex items-center ${isPhone ? '' : 'ml-auto gap-1'}`}>
+        {isWide ? (
           <>
-            <span className="text-slate-600">/</span>
-            <span className="font-mono text-orange-300">{branch}</span>
+            <BarButton title="Reset view (Esc)" onClick={onResetView}>
+              <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+              Reset view
+            </BarButton>
+            <BarButton data-focus-id="gallery-button" onClick={onOpenGallery}>
+              <Images aria-hidden="true" className="h-3.5 w-3.5" />
+              Gallery
+            </BarButton>
+          </>
+        ) : (
+          <>
+            <IconButton label="Reset view" hint="Reset view (Esc)" onClick={onResetView}>
+              <RotateCcw aria-hidden="true" className="h-4 w-4" />
+            </IconButton>
+            <IconButton label="Gallery" data-focus-id="gallery-button" onClick={onOpenGallery}>
+              <Images aria-hidden="true" className="h-4 w-4" />
+            </IconButton>
           </>
         )}
-        <span className="mx-1 text-slate-600">·</span>
-        <span className="text-slate-400">
-          <kbd className="rounded bg-white/10 px-1 py-0.5 font-mono text-[10px] text-slate-200">Esc</kbd> reset
-        </span>
-        <span className="text-slate-400">
-          <kbd className="rounded bg-white/10 px-1 py-0.5 font-mono text-[10px] text-slate-200">Space</kbd> play
-        </span>
+        {statusButton}
       </div>
     </header>
+  );
+}
+
+function BarButton({
+  children,
+  ...rest
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-slate-200 transition hover:bg-hud-raised hover:text-white"
+      {...rest}
+    >
+      {children}
+    </button>
   );
 }

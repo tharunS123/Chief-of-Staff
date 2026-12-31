@@ -77,7 +77,7 @@ export function WebGLContextLostOverlay({ onReload }: { onReload: () => void }) 
       role="alert"
       className="flex h-full w-full items-center justify-center bg-gradient-to-b from-[#1e293b] via-[#4a2e1c] to-[#7c4322] p-8"
     >
-      <div className="max-w-md rounded-2xl border border-amber-400/30 bg-[#121822]/92 p-6 text-center shadow-glass backdrop-blur-md">
+      <div className="max-w-md rounded-2xl border border-amber-400/30 bg-[#121822]/90 p-6 text-center shadow-glass backdrop-blur-md">
         <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-amber-500/15 text-amber-300">
           <AlertTriangle className="h-5 w-5" />
         </div>

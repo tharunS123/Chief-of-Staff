@@ -9,11 +9,14 @@ export const LIMITS = Object.freeze({
   arrayEntry: 240,
 });
 
-const PRIVATE_KEY_RE = /-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g;
-const KNOWN_TOKEN_RE = /(sk-[a-zA-Z0-9_-]{16,}|gh[pousr]_[a-zA-Z0-9]{20,}|xox[baprs]-[a-zA-Z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})/g;
+// `[A-Z ]*` also covers PKCS#8 ("BEGIN PRIVATE KEY"); `|$` covers a key the log cut short.
+const PRIVATE_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+const KNOWN_TOKEN_RE = /(sk-[a-zA-Z0-9_-]{16,}|[rsp]k_(?:live|test)_[a-zA-Z0-9]{16,}|gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|glpat-[a-zA-Z0-9_-]{16,}|npm_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}(?:\.[a-zA-Z0-9_-]+)?)/g;
 const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi;
-const KV_SECRET_RE = /(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*["']?(?!\[REDACTED\])[^\s"',}&]{8,}["']?/gi;
+// The optional suffix covers names like SECRET_ACCESS_KEY; the optional quote covers JSON ("password": "...").
+const KV_SECRET_RE = /(api[_-]?key|token|secret|password|passwd|passphrase|authorization)(?:[_-][a-z0-9_-]{0,24})?["']?\s*[:=]\s*["']?(?!\[REDACTED\])[^\s"',}&]{8,}["']?/gi;
 const URL_QUERY_SECRET_RE = /([?&](?:token|key|api_key|secret|sig)=)[^&\s]+/gi;
+const URL_USERINFO_RE = /(:\/\/)[^\s/:@]+:[^\s/@]+@/g;
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -25,16 +28,36 @@ function getNormalizedHome(homeDir) {
   return raw.replace(/[\\/]+$/, '');
 }
 
+const homeMatchers = new Map(); // home -> compiled patterns
+
+function getHomeMatchers(home) {
+  let matchers = homeMatchers.get(home);
+  if (!matchers) {
+    // No constraint on what comes before: "file:///Users/alice" and "/private/Users/alice" leak the name too.
+    const end = '(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])';
+    matchers = [new RegExp(`${escapeRegExp(home)}${end}`, 'gi')];
+    const urlEncoded = encodeURIComponent(home);
+    if (urlEncoded !== home) matchers.push(new RegExp(`${escapeRegExp(urlEncoded)}(?![A-Za-z0-9_-])`, 'gi'));
+    // Claude Code names its folders by the path with every separator turned into "-".
+    const dashed = home.replace(/[^A-Za-z0-9]/g, '-');
+    if (dashed.length >= 6) matchers.push(new RegExp(`${escapeRegExp(dashed)}(?![A-Za-z0-9])`, 'gi'));
+    if (homeMatchers.size > 16) homeMatchers.clear();
+    homeMatchers.set(home, matchers);
+  }
+  return matchers;
+}
+
 /**
- * Replaces occurrences of the user's home directory prefix with `~`.
+ * Replaces occurrences of the user's home directory (plain, URL-encoded or
+ * dash-encoded) with `~`.
  */
 export function shortenHomePath(value, homeDir) {
   if (typeof value !== 'string') return '';
   const home = getNormalizedHome(homeDir);
   if (!home) return value;
-  const escaped = escapeRegExp(home);
-  const homeRe = new RegExp(`(^|[\\s"'\\\`([<{=:,;])${escaped}(?=$|[\\/\\\\\\s"'\\\`\\)\\]}>,;:])`, 'g');
-  return value.replace(homeRe, '$1~');
+  let out = value;
+  for (const matcher of getHomeMatchers(home)) out = out.replace(matcher, '~');
+  return out;
 }
 
 /**
@@ -57,6 +80,7 @@ export function redactText(value, maxLen, options = {}) {
   let text = typeof value === 'string' ? value : String(value);
 
   text = text.replace(PRIVATE_KEY_RE, '[REDACTED]');
+  text = text.replace(URL_USERINFO_RE, '$1[REDACTED]@');
   text = text.replace(URL_QUERY_SECRET_RE, '$1[REDACTED]');
   text = text.replace(BEARER_RE, '[REDACTED]');
   text = text.replace(KV_SECRET_RE, '[REDACTED]');
@@ -207,6 +231,16 @@ export function redactEvent(event, options = {}) {
     if (typeof event.payload.round === 'number') {
       payload.round = Math.max(0, Math.round(event.payload.round));
     }
+    if (typeof event.payload.elapsedMs === 'number') {
+      payload.elapsedMs = Math.max(0, Math.round(event.payload.elapsedMs));
+    }
+    for (const key of ['startedAt', 'completedAt']) {
+      const value = event.payload[key];
+      if (value === null || (typeof value === 'string' && !Number.isNaN(Date.parse(value)))) payload[key] = value;
+    }
+    if (Array.isArray(event.payload.deliverables)) {
+      payload.deliverables = redactArray(event.payload.deliverables, LIMITS.arrayEntry, options);
+    }
     if (typeof event.payload.escalated === 'boolean') payload.escalated = event.payload.escalated;
     if (typeof event.payload.blockedQuestion === 'string') {
       payload.blockedQuestion = redactText(event.payload.blockedQuestion, LIMITS.blockedQuestion, options);
@@ -274,6 +308,10 @@ export function redactSessionSummary(summary, options = {}) {
     updatedAt: typeof summary?.updatedAt === 'string' ? summary.updatedAt : new Date(0).toISOString(),
     taskCount: Math.max(0, Math.round(Number(summary?.taskCount) || 0)),
     blockedCount: Math.max(0, Math.round(Number(summary?.blockedCount) || 0)),
+    repoName: redactText(summary?.repoName ?? '', 120, options),
+    repoPathRedacted: redactPath(summary?.repoPathRedacted ?? '', LIMITS.arrayEntry, options),
+    branch: summary?.branch ? redactText(summary.branch, LIMITS.arrayEntry, options) : null,
+    isWatchedRepo: Boolean(summary?.isWatchedRepo),
   };
 }
 

@@ -1,77 +1,42 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Maximize2, Minus, Plus } from 'lucide-react';
-import { getAgentAccentHex, shortAgentLabel, STATUS_STYLES } from '../lib/palette';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react';
+import { Maximize2, Minus, Plus } from 'lucide-react';
+import { getAgentAccentHex } from '../lib/palette';
+import { BOT_ART, getSectorArt, HUB_ART, POD_EXTENT, type ArtQuad } from './artMetrics';
+import { createBotPose, samplePath, updateBotPose } from './botMotion';
+import { ART_LABEL_LAYOUT, ColonyLabels, createLabelRegistry, placeLabels } from './ColonyLabels';
+import { useColonyModel, type ColonySector } from './colonyModel';
+import { DUSK_BACKDROP } from './duskBackdrop';
+import { getFreeRect } from './framing';
 import {
-  BOT_RENDER,
-  CHIEF_OF_STAFF_RENDER,
-  getAgentRender,
-  hasCustomAgentCutout,
-} from '../lib/renders';
-import type { AgentSpec, MissionControlSnapshot, TaskNode } from '../types/mission';
+  getColonyShape,
+  HUB_BASE_WIDTH,
+  HUB_POINT,
+  SECTOR_BASE_WIDTH,
+  type GroundPoint,
+} from './placement';
+import { stepSprings } from './spring';
+import { getStatusColor } from './statusLook';
+import { useCameraCommand } from './useCameraCommand';
+import { useElementSize, useViewInsets } from './useViewport';
+import type { ViewInsets } from './viewInsets';
+import type { MissionControlSnapshot, TaskStatus } from '../types/mission';
 
-const STAGE_W = 1400;
-const STAGE_H = 920;
-const HUB_POS = { x: 700, y: 455 } as const;
+/** Stage pixels per world unit, across and into the picture. Ground circles become ellipses. */
+const UNIT = 69;
+const TILT = 0.53;
+
 const MIN_ZOOM = 0.65;
 const MAX_ZOOM = 2.2;
-const RIGHT_SIDEBAR_PX = 356;
+const FOCUS_ZOOM = 1.45;
+const CLICK_SLOP_PX = 4;
+/** From this much free width the HUD leaves room beside its card for the zoom control. */
+const ZOOM_BESIDE_CARD_WIDTH = 736;
+const ZOOM_CONTROL_HEIGHT = 50;
 
-interface SectorPlacement {
-  x: number;
-  y: number;
-  width: number;
-}
-
-const BUNDLED_LAYOUT: Readonly<Record<string, SectorPlacement>> = {
-  'systems-architect': { x: 470, y: 225, width: 228 },
-  'voice-ai-engineer': { x: 930, y: 225, width: 222 },
-  'ux-designer': { x: 250, y: 412, width: 226 },
-  'data-architect': { x: 1150, y: 412, width: 226 },
-  'design-systems': { x: 348, y: 638, width: 228 },
-  'swift-macos-engineer': { x: 1052, y: 638, width: 222 },
-  'frontend-developer': { x: 572, y: 730, width: 228 },
-  'privacy-engineer': { x: 842, y: 730, width: 226 },
-};
-
-function getPlacement(agent: AgentSpec, extraIndex: number): SectorPlacement {
-  const preset = BUNDLED_LAYOUT[agent.name];
-  if (preset) return preset;
-
-  // Deterministic outer ellipse slot for any dynamic custom agents
-  const angle = -Math.PI * 0.75 + extraIndex * 0.85;
-  return {
-    x: HUB_POS.x + Math.cos(angle) * 560,
-    y: HUB_POS.y + Math.sin(angle) * 340,
-    width: 190,
-  };
-}
-
-function sampleQuadBezier(
-  p0x: number,
-  p0y: number,
-  cpx: number,
-  cpy: number,
-  p1x: number,
-  p1y: number,
-  t: number,
-): { x: number; y: number } {
-  const u = Math.max(0, Math.min(1, t));
-  const inv = 1 - u;
-  return {
-    x: inv * inv * p0x + 2 * inv * u * cpx + u * u * p1x,
-    y: inv * inv * p0y + 2 * inv * u * cpy + u * u * p1y,
-  };
-}
-
-function getControlPoint(x1: number, y1: number, x2: number, y2: number): { cpx: number; cpy: number } {
-  const mx = (x1 + x2) / 2;
-  const my = (y1 + y2) / 2;
-  const dist = Math.hypot(x2 - x1, y2 - y1);
-  return {
-    cpx: mx,
-    cpy: my - Math.min(68, dist * 0.16),
-  };
-}
+const stageX = (point: GroundPoint) => point.x * UNIT;
+const stageY = (point: GroundPoint) => point.z * UNIT * TILT;
+/** Stacking follows the ground: whatever stands nearer the viewer is drawn on top. */
+const stackAt = (y: number) => 1000 + Math.round(y);
 
 interface DustMote {
   left: string;
@@ -95,6 +60,270 @@ const DUST_MOTES: ReadonlyArray<DustMote> = [
   { left: '12%', top: '84%', size: 3, delay: '3.1s' },
 ];
 
+function Cutout({ art, className }: { art: ArtQuad; className?: string }) {
+  return (
+    <img
+      src={art.url}
+      alt=""
+      draggable={false}
+      className={`absolute max-w-none ${className ?? ''}`}
+      style={{
+        width: art.width * UNIT,
+        height: art.height * UNIT,
+        left: (art.offsetX - art.width / 2) * UNIT,
+        top: -(art.offsetY + art.height / 2) * UNIT,
+      }}
+    />
+  );
+}
+
+/** Module for agents that have no artwork, drawn to match the 3D view's built pod. */
+function CustomPod({ accentHex }: { accentHex: string }) {
+  const shade = `pod-${useId()}`;
+  return (
+    <svg
+      viewBox="-120 -125 240 190"
+      width={240}
+      height={190}
+      className="absolute max-w-none drop-shadow-[0_12px_16px_rgba(0,0,0,0.45)]"
+      style={{ left: -120, top: -125 }}
+    >
+      <linearGradient id={shade} x1="0" x2="1">
+        <stop offset="0.1" stopColor="#f0eae0" />
+        <stop offset="0.45" stopColor="#ddd5c9" />
+        <stop offset="1" stopColor="#8f867b" />
+      </linearGradient>
+      <path d="M-114 4 L-48 -50 L48 -50 L114 4 L114 20 L48 60 L-48 60 L-114 20Z" fill="#25211f" />
+      <path d="M-114 4 L-48 -50 L48 -50 L114 4 L48 44 L-48 44Z" fill="#4a4440" />
+      <path d="M-98 2 L-42 -42 L42 -42 L98 2 L42 35 L-42 35Z" fill="none" stroke={accentHex} strokeWidth="3" />
+      <path d="M-62 -34 V6 A62 26 0 0 0 62 6 V-34 A62 62 0 0 0 -62 -34Z" fill={`url(#${shade})`} />
+      <path d="M-62 -26 V-10 A62 26 0 0 0 62 -10 V-26 A62 26 0 0 1 -62 -26Z" fill="#1b222e" />
+      <circle cx="0" cy="-98" r="10" fill={accentHex} />
+      <circle cx="-3" cy="-101" r="3.5" fill="#fff" opacity="0.7" />
+    </svg>
+  );
+}
+
+function GroundEllipse({ width, background }: { width: number; background: string }) {
+  const height = width * TILT;
+  return (
+    <span
+      className="pointer-events-none absolute"
+      style={{ width, height, left: -width / 2, top: -height / 2, background }}
+    />
+  );
+}
+
+/** Status ring around a base. Same vocabulary as the 3D view's ground decals. */
+function StatusRing({ status, color, still }: { status: TaskStatus; color: string; still: boolean }) {
+  const rx = SECTOR_BASE_WIDTH * 0.6 * UNIT;
+  const ry = rx * TILT;
+  const shared = { cx: 0, cy: 0, rx, ry, fill: 'none', stroke: color } as const;
+  const flow = still ? undefined : 'animate-tether-flow';
+  return (
+    <svg className="pointer-events-none absolute overflow-visible" width={1} height={1}>
+      {status === 'queued' && <ellipse {...shared} strokeWidth={2} strokeDasharray="7 9" opacity={0.8} />}
+      {(status === 'briefing' || status === 'returning') && (
+        <>
+          <ellipse {...shared} strokeWidth={1.5} opacity={0.4} />
+          <ellipse
+            {...shared}
+            strokeWidth={4}
+            strokeLinecap="round"
+            strokeDasharray="60 30"
+            opacity={0.9}
+            className={flow}
+            style={status === 'returning' ? { animationDirection: 'reverse' } : undefined}
+          />
+        </>
+      )}
+      {status === 'working' && <ellipse {...shared} strokeWidth={4} opacity={0.95} />}
+      {status === 'blocked' && (
+        <>
+          <ellipse {...shared} rx={rx * 1.14} ry={ry * 1.14} strokeWidth={2} opacity={0.6} />
+          <ellipse {...shared} strokeWidth={8} className={still ? undefined : 'animate-beacon'} />
+        </>
+      )}
+      {status === 'verifying' && (
+        <ellipse {...shared} strokeWidth={5} strokeDasharray="24 12" className={flow} />
+      )}
+      {status === 'done' && <ellipse {...shared} strokeWidth={3} opacity={0.95} />}
+      {status === 'partial' && <ellipse {...shared} strokeWidth={5} strokeDasharray="46 46" />}
+    </svg>
+  );
+}
+
+/** Hex alpha of the glow around each base. */
+const AURA_ALPHA: Readonly<Record<TaskStatus, string>> = {
+  blocked: 'b0',
+  working: '88',
+  verifying: '80',
+  briefing: '58',
+  returning: '58',
+  partial: '58',
+  done: '60',
+  queued: '20',
+};
+
+interface StageProps {
+  sectors: ReadonlyArray<ColonySector>;
+  selectedTaskId: string | null;
+  reducedMotion: boolean;
+}
+
+/** Everything that stands still. Only renders again when the colony itself changes. */
+const Stage = memo(function Stage({ sectors, selectedTaskId, reducedMotion }: StageProps) {
+  return (
+    <>
+      {/* Light and shadow on the ground come first, so they never tint a bot or a building. */}
+      <div className="absolute" style={{ left: stageX(HUB_POINT), top: stageY(HUB_POINT) }}>
+        <GroundEllipse
+          width={HUB_BASE_WIDTH * 2 * UNIT}
+          background="radial-gradient(closest-side, rgba(168,85,247,0.62) 40%, rgba(168,85,247,0) 100%)"
+        />
+        <GroundEllipse
+          width={HUB_BASE_WIDTH * 1.35 * UNIT}
+          background="radial-gradient(closest-side, rgba(20,8,4,0.58) 60%, rgba(20,8,4,0) 100%)"
+        />
+      </div>
+      {sectors.map(({ agent, place, task }) => {
+        const status = task?.status ?? null;
+        const color = getStatusColor(status, getAgentAccentHex(agent));
+        return (
+          <div key={agent.name} className="absolute" style={{ left: stageX(place), top: stageY(place) }}>
+            <GroundEllipse
+              width={SECTOR_BASE_WIDTH * 2.1 * UNIT}
+              background={`radial-gradient(closest-side, ${color}${status ? AURA_ALPHA[status] : '38'} 42%, ${color}00 100%)`}
+            />
+            <GroundEllipse
+              width={SECTOR_BASE_WIDTH * 1.3 * UNIT}
+              background="radial-gradient(closest-side, rgba(20,8,4,0.55) 62%, rgba(20,8,4,0) 100%)"
+            />
+            {status && <StatusRing status={status} color={color} still={reducedMotion} />}
+            {task !== null && task.id === selectedTaskId && (
+              <svg className="pointer-events-none absolute overflow-visible" width={1} height={1}>
+                <ellipse
+                  rx={SECTOR_BASE_WIDTH * 0.69 * UNIT}
+                  ry={SECTOR_BASE_WIDTH * 0.69 * UNIT * TILT}
+                  fill="none"
+                  stroke="#f8fafc"
+                  strokeWidth={3}
+                />
+              </svg>
+            )}
+          </div>
+        );
+      })}
+
+      <svg className="pointer-events-none absolute overflow-visible" width={1} height={1}>
+        {sectors.map(({ agent, place, task }) => {
+          const status = task?.status ?? null;
+          const color = getStatusColor(status, getAgentAccentHex(agent));
+          const [from, middle, to] = [0, 0.5, 1].map((t) => {
+            const point = samplePath(place, t);
+            return { x: stageX(point), y: stageY(point) };
+          }) as [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
+          const bendX = 2 * middle.x - (from.x + to.x) / 2;
+          const bendY = 2 * middle.y - (from.y + to.y) / 2;
+          const d = `M ${from.x} ${from.y} Q ${bendX} ${bendY} ${to.x} ${to.y}`;
+          const isMoving =
+            status === 'briefing' || status === 'working' || status === 'returning' || status === 'verifying';
+          const isLoud = isMoving || status === 'blocked';
+          return (
+            <g key={agent.name} fill="none" stroke={color} strokeLinecap="round">
+              {isLoud && <path d={d} strokeWidth={10} opacity={0.2} />}
+              <path
+                d={d}
+                strokeWidth={status === 'blocked' ? 4 : isLoud ? 3 : 2}
+                strokeDasharray={isLoud ? '10 8' : '6 12'}
+                opacity={isLoud ? 0.95 : 0.4}
+                className={isMoving && !reducedMotion ? 'animate-tether-flow' : undefined}
+                style={status === 'briefing' || status === 'working' ? undefined : { animationDirection: 'reverse' }}
+              />
+            </g>
+          );
+        })}
+      </svg>
+
+      <div className="group absolute" style={{ left: stageX(HUB_POINT), top: stageY(HUB_POINT), zIndex: stackAt(0) }}>
+        <Cutout
+          art={HUB_ART}
+          className="cursor-pointer drop-shadow-[0_14px_18px_rgba(0,0,0,0.4)] transition-transform duration-200 group-hover:-translate-y-1"
+        />
+      </div>
+
+      {sectors.map(({ agent, place, task }) => {
+        const status = task?.status ?? null;
+        const accentHex = getAgentAccentHex(agent);
+        const color = getStatusColor(status, accentHex);
+        const art = getSectorArt(agent.name);
+        const y = stageY(place);
+        return (
+          <div
+            key={agent.name}
+            data-agent={agent.name}
+            className="group absolute"
+            style={{ left: stageX(place), top: y, zIndex: stackAt(y) }}
+          >
+            {status === 'blocked' && (
+              <span
+                className="pointer-events-none absolute"
+                style={{
+                  left: -70,
+                  width: 140,
+                  top: -((art ?? POD_EXTENT).up * UNIT) - 95,
+                  height: 230,
+                  background: `linear-gradient(180deg, ${color}00 0%, ${color}b3 45%, ${color} 100%)`,
+                  maskImage: 'linear-gradient(90deg, transparent, #000 38%, #000 62%, transparent)',
+                  WebkitMaskImage: 'linear-gradient(90deg, transparent, #000 38%, #000 62%, transparent)',
+                }}
+              />
+            )}
+            <div className="cursor-pointer transition-transform duration-200 group-hover:-translate-y-1">
+              {art ? (
+                <Cutout art={art} className="drop-shadow-[0_12px_16px_rgba(0,0,0,0.4)]" />
+              ) : (
+                <CustomPod accentHex={accentHex} />
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+});
+
+/** Where the view is centred on the stage, how far in, and where on screen that centre sits. */
+const VIEW_KEYS = ['x', 'y', 'logScale', 'anchorX', 'anchorY'] as const;
+type View = Record<(typeof VIEW_KEYS)[number], number>;
+const SETTLED: Readonly<View> = { x: 0.2, y: 0.2, logScale: 0.0004, anchorX: 0.2, anchorY: 0.2 };
+const createView = (): View => ({ x: 0, y: 0, logScale: 0, anchorX: 0, anchorY: 0 });
+
+type Hold = { kind: 'overview' } | { kind: 'focus'; agentName: string } | { kind: 'user' };
+
+interface StageBounds {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function getStageBounds(placements: ReadonlyMap<string, GroundPoint>): StageBounds {
+  const bounds: StageBounds = { left: 0, right: 0, top: 0, bottom: 0 };
+  const include = (place: GroundPoint, half: number, up: number, down: number) => {
+    bounds.left = Math.min(bounds.left, stageX(place) - half * UNIT);
+    bounds.right = Math.max(bounds.right, stageX(place) + half * UNIT);
+    bounds.top = Math.min(bounds.top, stageY(place) - up * UNIT);
+    bounds.bottom = Math.max(bounds.bottom, stageY(place) + down * UNIT);
+  };
+  include(HUB_POINT, HUB_BASE_WIDTH / 2, HUB_ART.up, HUB_ART.down);
+  placements.forEach((place, name) => {
+    const { up, down } = getSectorArt(name) ?? POD_EXTENT;
+    include(place, SECTOR_BASE_WIDTH * 0.6, up, down);
+  });
+  return bounds;
+}
+
 interface DioramaColonyViewProps {
   snapshot: MissionControlSnapshot;
   selectedTaskId: string | null;
@@ -102,12 +331,18 @@ interface DioramaColonyViewProps {
   reducedMotion: boolean;
   onSelectSector: (agentName: string, taskId: string | null) => void;
   onResetSelection: () => void;
+  /** HUD coverage in CSS px; defaults to the HUD's resting layout for the current width. */
+  viewInsets?: ViewInsets;
 }
 
-interface CameraState {
-  panX: number;
-  panY: number;
-  zoom: number;
+interface Drag {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  moved: boolean;
+  target: Element | null;
 }
 
 export function DioramaColonyView({
@@ -117,336 +352,245 @@ export function DioramaColonyView({
   reducedMotion,
   onSelectSector,
   onResetSelection,
+  viewInsets,
 }: DioramaColonyViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 1280, h: 800 });
-  const [camera, setCamera] = useState<CameraState>({ panX: 0, panY: 0, zoom: 1 });
-  const [animTime, setAnimTime] = useState(0);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const percentRef = useRef<HTMLSpanElement>(null);
+  const botRefs = useRef(new Map<string, HTMLDivElement>());
+  const dragRef = useRef<Drag | null>(null);
+  const registry = useMemo(() => createLabelRegistry(), []);
 
-  const dragRef = useRef<{
-    active: boolean;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originPanX: number;
-    originPanY: number;
-    moved: boolean;
-  }>({
-    active: false,
-    pointerId: -1,
-    startX: 0,
-    startY: 0,
-    originPanX: 0,
-    originPanY: 0,
-    moved: false,
+  const viewport = useElementSize(containerRef);
+  const insets = useViewInsets(viewport.width, viewInsets);
+  // On narrow screens the zoom control sits below the colony; keep the front row clear of it.
+  const isBesideCard = viewport.width - insets.left - insets.right >= ZOOM_BESIDE_CARD_WIDTH;
+  const free = getFreeRect(viewport, {
+    ...insets,
+    bottom: insets.bottom + (isBesideCard ? 0 : ZOOM_CONTROL_HEIGHT),
+  });
+  const shape = getColonyShape(free.width, free.height);
+  const { sectors, placements, selectedAgentName } = useColonyModel(snapshot, selectedTaskId, shape);
+
+  const bounds = useMemo(() => getStageBounds(placements), [placements]);
+  const fitScale = Math.min(
+    free.width / (bounds.right - bounds.left),
+    free.height / (bounds.bottom - bounds.top),
+  );
+  const anchorX = free.left + free.width / 2;
+  const anchorY = free.top + free.height / 2;
+
+  const view = useRef({
+    pose: createView(),
+    goal: createView(),
+    velocity: createView(),
+    moving: false,
+    hold: { kind: 'overview' } as Hold,
+    size: '',
   });
 
-  const lerpRafRef = useRef<number | null>(null);
-  const cameraRef = useRef<CameraState>(camera);
-  cameraRef.current = camera;
-
-  // Measure viewport cleanly so the lander centers inside the visible area left of the sidebar.
-  useEffect(() => {
-    const updateSize = () => {
-      const el = containerRef.current;
-      if (!el) return;
-      setViewport({ w: el.clientWidth || 1280, h: el.clientHeight || 800 });
-    };
-    updateSize();
-    window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
-  }, []);
-
-  const visibleRightInset = viewport.w >= 768 ? RIGHT_SIDEBAR_PX : 0;
-  const usableW = Math.max(360, viewport.w - visibleRightInset);
-  const usableH = Math.max(360, viewport.h);
-  const baseScale = Math.min(usableW / (STAGE_W * 0.96), usableH / (STAGE_H * 0.96));
-  const centerX = usableW / 2;
-  const centerY = usableH / 2;
-
-  const cancelLerp = useCallback(() => {
-    if (lerpRafRef.current !== null) {
-      cancelAnimationFrame(lerpRafRef.current);
-      lerpRafRef.current = null;
+  /** Writes the view straight to the DOM; React is not involved in motion. */
+  const applyView = useCallback(() => {
+    const { pose } = view.current;
+    const scale = Math.exp(pose.logScale);
+    const left = pose.anchorX - pose.x * scale;
+    const top = pose.anchorY - pose.y * scale;
+    if (stageRef.current) {
+      stageRef.current.style.transform = `translate3d(${left}px, ${top}px, 0) scale(${scale})`;
     }
-  }, []);
-
-  const animateCameraTo = useCallback(
-    (target: CameraState) => {
-      cancelLerp();
-      if (reducedMotion) {
-        setCamera(target);
-        return;
-      }
-      const start = { ...cameraRef.current };
-      const startTime = performance.now();
-      const durationMs = 520;
-
-      const step = (now: number) => {
-        const rawT = Math.min(1, (now - startTime) / durationMs);
-        const eased = 1 - Math.pow(1 - rawT, 3);
-        setCamera({
-          panX: start.panX + (target.panX - start.panX) * eased,
-          panY: start.panY + (target.panY - start.panY) * eased,
-          zoom: start.zoom + (target.zoom - start.zoom) * eased,
-        });
-        if (rawT < 1) {
-          lerpRafRef.current = requestAnimationFrame(step);
-        } else {
-          lerpRafRef.current = null;
-        }
-      };
-
-      lerpRafRef.current = requestAnimationFrame(step);
-    },
-    [cancelLerp, reducedMotion],
-  );
-
-  useEffect(() => () => cancelLerp(), [cancelLerp]);
-
-  // Subtle animation clock for multiple moving bots
-  useEffect(() => {
-    if (reducedMotion) {
-      setAnimTime(0);
-      return;
+    if (percentRef.current) {
+      const percent = `${Math.round((scale / fitScale) * 100)}%`;
+      if (percentRef.current.textContent !== percent) percentRef.current.textContent = percent;
     }
-    let rafId = 0;
-    const t0 = performance.now();
-    const tick = (now: number) => {
-      setAnimTime((now - t0) / 1000);
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [reducedMotion]);
+    placeLabels(registry, viewport.width, (place, rise, out) => {
+      out.x = left + stageX(place) * scale;
+      out.y = top + (stageY(place) - rise * UNIT) * scale;
+      out.depth = -place.z;
+    });
+  }, [fitScale, registry, viewport.width]);
 
-  const specialists = useMemo(
-    () => snapshot.agents.filter((a) => !a.isHub),
-    [snapshot.agents],
-  );
-
-  const taskByAgent = useMemo(() => {
-    const priority: Record<TaskNode['status'], number> = {
-      blocked: 8,
-      working: 7,
-      verifying: 6,
-      briefing: 5,
-      returning: 4,
-      partial: 3,
-      queued: 2,
-      done: 1,
-    };
-    const map = new Map<string, TaskNode>();
-    for (const task of snapshot.tasks) {
-      if (task.archived) continue;
-      const existing = map.get(task.agentName);
-      if (!existing || priority[task.status] > priority[existing.status]) {
-        map.set(task.agentName, task);
-      }
-    }
-    return map;
-  }, [snapshot.tasks]);
-
-  const placements = useMemo(() => {
-    let extra = 0;
-    const map = new Map<string, SectorPlacement>();
-    for (const agent of specialists) {
-      if (!BUNDLED_LAYOUT[agent.name]) {
-        map.set(agent.name, getPlacement(agent, extra));
-        extra += 1;
+  const goTo = useCallback(
+    (hold: Hold, instant: boolean) => {
+      const state = view.current;
+      const { goal } = state;
+      state.hold = hold;
+      goal.anchorX = anchorX;
+      goal.anchorY = anchorY;
+      const place = hold.kind === 'focus' ? placements.get(hold.agentName) : undefined;
+      if (place) {
+        goal.x = stageX(place);
+        goal.y = stageY(place) - 0.6 * UNIT;
+        goal.logScale = Math.log(fitScale * FOCUS_ZOOM);
       } else {
-        map.set(agent.name, getPlacement(agent, 0));
+        goal.x = (bounds.left + bounds.right) / 2;
+        goal.y = (bounds.top + bounds.bottom) / 2;
+        goal.logScale = Math.log(fitScale);
       }
-    }
-    return map;
-  }, [specialists]);
-
-  // Focus camera gently when a task/sector is selected or Focus in Colony / Reset View is triggered
-  useEffect(() => {
-    if (focusNonce === 0) return;
-    const selectedTask = snapshot.tasks.find((t) => t.id === selectedTaskId);
-    if (!selectedTask) {
-      animateCameraTo({ panX: 0, panY: 0, zoom: 1 });
-      return;
-    }
-    const placement = placements.get(selectedTask.agentName);
-    if (!placement) {
-      animateCameraTo({ panX: 0, panY: 0, zoom: 1 });
-      return;
-    }
-    const targetZoom = 1.24;
-    const dx = (STAGE_W / 2 - placement.x) * baseScale * targetZoom * 0.72;
-    const dy = (STAGE_H / 2 - placement.y) * baseScale * targetZoom * 0.72;
-    animateCameraTo({ panX: dx, panY: dy, zoom: targetZoom });
-  }, [focusNonce, selectedTaskId, snapshot.tasks, placements, baseScale, animateCameraTo]);
-
-  // Depth-sorted drawable items (hub + specialists) by ground y coordinate
-  const sortedItems = useMemo(() => {
-    type DrawItem =
-      | { kind: 'hub'; y: number }
-      | { kind: 'sector'; agent: AgentSpec; placement: SectorPlacement; y: number };
-
-    const items: DrawItem[] = [{ kind: 'hub', y: HUB_POS.y }];
-    for (const agent of specialists) {
-      const placement = placements.get(agent.name);
-      if (placement) {
-        items.push({ kind: 'sector', agent, placement, y: placement.y });
+      state.moving = !(instant || reducedMotion);
+      if (!state.moving) {
+        Object.assign(state.pose, goal);
+        Object.assign(state.velocity, createView());
+        applyView();
       }
-    }
-    items.sort((a, b) => a.y - b.y);
-    return items;
-  }, [specialists, placements]);
+    },
+    [anchorX, anchorY, applyView, bounds, fitScale, placements, reducedMotion],
+  );
 
-  // Compute live worker bot positions for all agents that have tasks (plus subtle parked bots when idle)
-  const botSprites = useMemo(() => {
-    return specialists
-      .filter((agent) => taskByAgent.has(agent.name))
-      .map((agent) => {
-        const task = taskByAgent.get(agent.name)!;
-        const placement = placements.get(agent.name)!;
-        const status = task.status;
-        const seed = agent.sectorIndex * 1.37;
-        const t = reducedMotion ? 0 : animTime + seed;
+  // Frame the colony before the first paint and whenever the free area or the colony changes size.
+  // A view the user has moved is left alone.
+  useLayoutEffect(() => {
+    const state = view.current;
+    const size = `${viewport.width}x${viewport.height}`;
+    const resized = state.size !== size;
+    state.size = size;
+    if (state.hold.kind !== 'user') goTo(state.hold, resized);
+  }, [goTo, viewport.width, viewport.height]);
 
-        const hubAnchorX = HUB_POS.x + Math.sign(placement.x - HUB_POS.x || 1) * 92;
-        const hubAnchorY = HUB_POS.y + 44;
-        const apronX = placement.x + (placement.x < HUB_POS.x ? 76 : -76);
-        const apronY = placement.y + 52;
-        const { cpx, cpy } = getControlPoint(hubAnchorX, hubAnchorY, apronX, apronY);
+  useCameraCommand(focusNonce, selectedAgentName, (command) => goTo(command, false));
 
-        let x = apronX;
-        let y = apronY;
-        let flipX = placement.x < HUB_POS.x;
-        let stateClass = '';
-        let showChip: 'cyan' | 'emerald' | null = null;
-        let showQuestion = false;
+  // Labels can change size with their text, so place them after every render too.
+  useLayoutEffect(applyView);
 
-        if (status === 'queued') {
-          const angle = (agent.sectorIndex * Math.PI * 2) / 8;
-          x = HUB_POS.x + Math.cos(angle) * 145;
-          y = HUB_POS.y + Math.sin(angle) * 82 + 24;
-          flipX = placement.x < x;
-        } else if (status === 'briefing') {
-          const p = reducedMotion ? 0.52 : (t * 0.24) % 1;
-          const pt = sampleQuadBezier(hubAnchorX, hubAnchorY, cpx, cpy, apronX, apronY, p);
-          x = pt.x;
-          y = pt.y;
-          flipX = apronX < hubAnchorX;
-          stateClass = reducedMotion ? '' : 'animate-bot-bob';
-          showChip = 'cyan';
-        } else if (status === 'working') {
-          const orbit = reducedMotion ? 0.2 : Math.sin(t * 1.05) * 38;
-          const prevOrbit = reducedMotion ? 0.2 : Math.sin((t - 0.05) * 1.05) * 38;
-          x = placement.x + orbit;
-          y = placement.y + 62 + (reducedMotion ? 0 : Math.cos(t * 1.05) * 12);
-          flipX = orbit < prevOrbit;
-          stateClass = reducedMotion ? '' : 'animate-bot-bob';
-          showChip = 'cyan';
-        } else if (status === 'blocked') {
-          x = apronX;
-          y = apronY;
-          flipX = HUB_POS.x < x;
-          stateClass = reducedMotion ? '' : 'animate-bot-rock';
-          showQuestion = true;
-        } else if (status === 'verifying') {
-          const pace = reducedMotion ? 0 : Math.sin(t * 0.85) * 56;
-          const prevPace = reducedMotion ? 0 : Math.sin((t - 0.05) * 0.85) * 56;
-          x = placement.x + pace;
-          y = placement.y + 72;
-          flipX = pace < prevPace;
-          stateClass = reducedMotion ? '' : 'animate-bot-bob';
-        } else if (status === 'returning') {
-          const p = reducedMotion ? 0.48 : (t * 0.24) % 1;
-          const pt = sampleQuadBezier(apronX, apronY, cpx, cpy, hubAnchorX, hubAnchorY, p);
-          x = pt.x;
-          y = pt.y;
-          flipX = hubAnchorX < apronX;
-          stateClass = reducedMotion ? '' : 'animate-bot-bob';
-          showChip = 'emerald';
-        } else if (status === 'done') {
-          x = apronX;
-          y = apronY + 8;
-          flipX = HUB_POS.x < x;
-        } else if (status === 'partial') {
-          x = apronX + (placement.x < HUB_POS.x ? -18 : 18);
-          y = apronY + 12;
-          flipX = HUB_POS.x < x;
-        }
+  const bots = useMemo(
+    () =>
+      sectors.flatMap(({ agent, place, task }, index) =>
+        task ? [{ name: agent.name, place, status: task.status, phase: index * 1.37 }] : [],
+      ),
+    [sectors],
+  );
 
-        return {
-          agent,
-          task,
-          x,
-          y,
-          flipX,
-          stateClass,
-          showChip,
-          showQuestion,
-        };
-      });
-  }, [specialists, taskByAgent, placements, animTime, reducedMotion]);
+  const poseBots = useCallback(
+    (seconds: number) => {
+      for (const { name, place, status, phase } of bots) {
+        const element = botRefs.current.get(name);
+        if (!element) continue;
+        const pose = updateBotPose(createBotPose(), status, place, seconds + phase, reducedMotion);
+        const y = stageY(pose);
+        element.style.transform = `translate3d(${stageX(pose)}px, ${y}px, 0)`;
+        element.style.zIndex = String(stackAt(y));
+        element.style.opacity = String(pose.opacity);
+        const figure = element.lastElementChild as HTMLElement;
+        const facing = pose.headingX < 0 ? -1 : 1;
+        figure.style.transform = `translateY(${-pose.y * UNIT}px) rotate(${-pose.tilt}rad) scaleX(${facing})`;
+      }
+    },
+    [bots, reducedMotion],
+  );
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button')) return;
-    cancelLerp();
-    dragRef.current = {
-      active: true,
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      originPanX: camera.panX,
-      originPanY: camera.panY,
-      moved: false,
+  useLayoutEffect(() => {
+    poseBots(performance.now() / 1000);
+    if (reducedMotion) return;
+    let frame = 0;
+    let previous = performance.now();
+    const tick = (now: number) => {
+      poseBots(now / 1000);
+      const state = view.current;
+      if (state.moving) {
+        const delta = Math.max(0, now - previous) / 1000;
+        state.moving = !stepSprings(VIEW_KEYS, state.pose, state.goal, state.velocity, SETTLED, delta);
+        applyView();
+      }
+      previous = now;
+      frame = requestAnimationFrame(tick);
     };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [poseBots, applyView, reducedMotion]);
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag.active || drag.pointerId !== e.pointerId) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    if (Math.hypot(dx, dy) > 4) drag.moved = true;
-    setCamera((prev) => ({
-      ...prev,
-      panX: drag.originPanX + dx,
-      panY: drag.originPanY + dy,
-    }));
-  };
+  const takeOver = useCallback(() => {
+    const state = view.current;
+    state.moving = false;
+    state.hold = { kind: 'user' };
+    Object.assign(state.velocity, createView());
+  }, []);
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag.active || drag.pointerId !== e.pointerId) return;
-    drag.active = false;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if capture was already released.
-    }
-    if (!drag.moved) {
-      onResetSelection();
-    }
-  };
+  const clampScale = useCallback(
+    (scale: number) => Math.min(fitScale * MAX_ZOOM, Math.max(fitScale * MIN_ZOOM, scale)),
+    [fitScale],
+  );
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    cancelLerp();
-    const factor = e.deltaY < 0 ? 1.1 : 0.91;
-    setCamera((prev) => ({
-      ...prev,
-      zoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * factor)),
-    }));
-  };
+  // Attached by hand because React's wheel listener is passive, and a trackpad pinch would
+  // otherwise zoom the whole page.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      takeOver();
+      const { pose } = view.current;
+      const box = container.getBoundingClientRect();
+      const before = Math.exp(pose.logScale);
+      const after = clampScale(before * Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015)));
+      // Keep the spot under the pointer still.
+      const fromX = event.clientX - box.left - pose.anchorX;
+      const fromY = event.clientY - box.top - pose.anchorY;
+      pose.x += fromX / before - fromX / after;
+      pose.y += fromY / before - fromY / after;
+      pose.logScale = Math.log(after);
+      applyView();
+    };
+    container.addEventListener('wheel', handleWheel, { passive: false });
+    return () => container.removeEventListener('wheel', handleWheel);
+  }, [applyView, clampScale, takeOver]);
 
   const zoomBy = (factor: number) => {
-    const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cameraRef.current.zoom * factor));
-    animateCameraTo({ ...cameraRef.current, zoom: next });
+    const state = view.current;
+    const from = state.moving ? state.goal : state.pose;
+    const logScale = Math.log(clampScale(Math.exp(from.logScale) * factor));
+    state.goal = { ...from, logScale };
+    state.hold = { kind: 'user' };
+    state.moving = !reducedMotion;
+    if (reducedMotion) {
+      state.pose = { ...state.goal };
+      applyView();
+    }
   };
 
-  const resetZoom = () => {
-    animateCameraTo({ panX: 0, panY: 0, zoom: 1 });
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    const target = event.target as Element;
+    if (event.button !== 0 || target.closest('button')) return;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      moved: false,
+      target,
+    };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
   };
 
-  const effectiveScale = baseScale * camera.zoom;
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.moved) {
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <= CLICK_SLOP_PX) return;
+      drag.moved = true;
+      takeOver();
+    }
+    const { pose } = view.current;
+    const scale = Math.exp(pose.logScale);
+    pose.x = Math.min(bounds.right, Math.max(bounds.left, pose.x - (event.clientX - drag.lastX) / scale));
+    pose.y = Math.min(bounds.bottom, Math.max(bounds.top, pose.y - (event.clientY - drag.lastY) / scale));
+    drag.lastX = event.clientX;
+    drag.lastY = event.clientY;
+    applyView();
+  };
+
+  const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    if (drag.moved || event.type === 'pointercancel') return;
+    const agentName = drag.target?.closest<HTMLElement>('[data-agent]')?.dataset.agent;
+    const sector = sectors.find(({ agent }) => agent.name === agentName);
+    if (sector) onSelectSector(sector.agent.name, sector.task?.id ?? null);
+    else onResetSelection();
+  };
+
+  const zoomButton =
+    'rounded-lg p-1.5 text-slate-200 transition hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-orange-400 max-md:p-2.5';
 
   return (
     <div
@@ -457,437 +601,93 @@ export function DioramaColonyView({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
-      onWheel={handleWheel}
-      className="relative h-full w-full cursor-grab overflow-hidden select-none active:cursor-grabbing"
-      style={{
-        background: [
-          'radial-gradient(ellipse 75% 42% at 38% 12%, rgba(217, 152, 96, 0.28) 0%, rgba(44, 53, 71, 0) 70%)',
-          'radial-gradient(ellipse 95% 60% at 38% 66%, rgba(196, 122, 68, 0.55) 0%, rgba(156, 86, 44, 0) 70%)',
-          'linear-gradient(180deg, #2c3547 0%, #3d4354 20%, #8e5f44 40%, #c98856 54%, #ab6233 74%, #824420 100%)',
-        ].join(', '),
-      }}
+      className="relative isolate z-0 h-full w-full cursor-grab touch-none select-none overflow-hidden active:cursor-grabbing"
+      style={{ background: DUSK_BACKDROP }}
     >
-      {/* Subtle organic crater depressions on the Mars basin (zero harsh stripes or floating donuts) */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0"
-        style={{
-          background: [
-            'radial-gradient(ellipse 14% 7% at 14% 72%, rgba(72, 34, 15, 0.34) 0%, rgba(198, 129, 78, 0.14) 55%, transparent 72%)',
-            'radial-gradient(ellipse 11% 5.5% at 62% 86%, rgba(68, 32, 14, 0.30) 0%, rgba(198, 129, 78, 0.12) 55%, transparent 74%)',
-            'radial-gradient(ellipse 9% 4.5% at 28% 50%, rgba(84, 41, 18, 0.22) 0%, transparent 70%)',
-            'radial-gradient(ellipse 16% 8% at 54% 48%, rgba(112, 54, 24, 0.18) 0%, transparent 72%)',
-          ].join(', '),
-        }}
-      />
-
-      {/* Ambient floating Mars dust motes */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-        {DUST_MOTES.map((m, idx) => (
+        {DUST_MOTES.map((mote) => (
           <span
-            key={idx}
-            className="animate-dust absolute rounded-full bg-amber-100/50 blur-[0.5px]"
+            key={mote.left}
+            className={`absolute rounded-full bg-amber-100/50 blur-[0.5px] ${reducedMotion ? 'opacity-40' : 'animate-dust'}`}
             style={{
-              left: m.left,
-              top: m.top,
-              width: m.size,
-              height: m.size,
-              animationDelay: m.delay,
+              left: mote.left,
+              top: mote.top,
+              width: mote.size,
+              height: mote.size,
+              animationDelay: mote.delay,
             }}
           />
         ))}
       </div>
 
-      {/* Transformed Isometric World Stage */}
-      <div
-        className="pointer-events-none absolute left-0 top-0"
-        style={{
-          width: STAGE_W,
-          height: STAGE_H,
-          transformOrigin: '0 0',
-          transform: `translate3d(${centerX + camera.panX - (STAGE_W * effectiveScale) / 2}px, ${centerY + camera.panY - (STAGE_H * effectiveScale) / 2}px, 0) scale(${effectiveScale})`,
-        }}
-      >
-        {/* Soft horizon ground plate shadow */}
-        <div
-          aria-hidden="true"
-          className="absolute rounded-full"
-          style={{
-            left: 140,
-            top: 155,
-            width: 1120,
-            height: 675,
-            background:
-              'radial-gradient(ellipse at center, rgba(64, 30, 12, 0.36) 0%, rgba(64, 30, 12, 0.14) 58%, transparent 76%)',
-          }}
-        />
-
-        {/* Animated SVG curved tether paths between hub lander and specialist sectors */}
-        <svg
-          width={STAGE_W}
-          height={STAGE_H}
-          viewBox={`0 0 ${STAGE_W} ${STAGE_H}`}
-          className="pointer-events-none absolute inset-0"
-          style={{ zIndex: 120 }}
-        >
-          {specialists.map((agent) => {
-            const placement = placements.get(agent.name);
-            if (!placement) return null;
-            const task = taskByAgent.get(agent.name) ?? null;
-            const status = task?.status ?? 'queued';
-            const accentHex = getAgentAccentHex(agent);
-            const { cpx, cpy } = getControlPoint(HUB_POS.x, HUB_POS.y + 18, placement.x, placement.y + 12);
-            const d = `M ${HUB_POS.x} ${HUB_POS.y + 18} Q ${cpx} ${cpy} ${placement.x} ${placement.y + 12}`;
-
-            const strokeColor =
-              status === 'blocked'
-                ? '#F59E0B'
-                : status === 'verifying'
-                  ? '#38BDF8'
-                  : status === 'done'
-                    ? '#22C55E'
-                    : accentHex;
-
-            const isActive = status === 'briefing' || status === 'working' || status === 'returning' || status === 'verifying';
-            const opacity =
-              status === 'blocked'
-                ? 0.9
-                : isActive
-                  ? 0.78
-                  : status === 'done'
-                    ? 0.35
-                    : 0.22;
-
-            return (
-              <g key={agent.name}>
-                {/* Subtle soft glow underline for active/blocked paths */}
-                {(isActive || status === 'blocked') && (
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={status === 'blocked' ? 8 : 6}
-                    strokeLinecap="round"
-                    opacity={0.18}
-                  />
-                )}
-                <path
-                  d={d}
-                  fill="none"
-                  stroke={strokeColor}
-                  strokeWidth={status === 'blocked' ? 3 : isActive ? 2.5 : 1.75}
-                  strokeDasharray={isActive || status === 'blocked' ? '10 8' : '6 10'}
-                  strokeLinecap="round"
-                  opacity={opacity}
-                  className={isActive || status === 'blocked' ? 'animate-tether-flow' : undefined}
-                />
-              </g>
-            );
-          })}
-        </svg>
-
-        {/* Depth-sorted Hub + Specialist Sectors */}
-        {sortedItems.map((item) => {
-          if (item.kind === 'hub') {
-            return (
-              <div
-                key="hub-chief-of-staff"
-                className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2"
-                style={{ left: HUB_POS.x, top: HUB_POS.y, width: 288, zIndex: HUB_POS.y }}
-              >
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onResetSelection();
-                  }}
-                  aria-label="Chief of Staff Central Lander"
-                  className="group relative flex w-full flex-col items-center focus-visible:outline-none"
-                >
-                  {/* Purple ground aura */}
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute bottom-4 h-24 w-64 rounded-full blur-2xl"
-                    style={{ backgroundColor: 'rgba(168, 85, 247, 0.34)' }}
-                  />
-                  {/* Soft contact shadow */}
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute bottom-3 h-14 w-60 rounded-full bg-black/45 blur-md"
-                  />
-                  <img
-                    src={CHIEF_OF_STAFF_RENDER.cutoutUrl}
-                    alt={CHIEF_OF_STAFF_RENDER.alt}
-                    draggable={false}
-                    className="relative z-10 w-full drop-shadow-[0_18px_22px_rgba(0,0,0,0.52)] transition duration-200 group-hover:-translate-y-1 group-hover:scale-[1.02]"
-                  />
-                  {/* Hub pill placed cleanly BELOW the ramp lip so it never overlaps the purple dome */}
-                  <span className="relative z-20 -mt-2 inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-purple-400/55 bg-[#121822]/92 px-3 py-1 text-[11px] font-semibold tracking-wide text-purple-100 shadow-lg backdrop-blur-md">
-                    <span className="h-2 w-2 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(168,85,247,0.9)]" />
-                    CHIEF OF STAFF · {snapshot.session.phase.toUpperCase()}
-                  </span>
-                </button>
-              </div>
-            );
-          }
-
-          const { agent, placement } = item;
-          const task = taskByAgent.get(agent.name) ?? null;
-          const status = task?.status ?? null;
-          const statusStyle = status ? STATUS_STYLES[status] : null;
-          const accentHex = getAgentAccentHex(agent);
-          const renderAsset = getAgentRender(agent.name);
-          const hasCutout = hasCustomAgentCutout(agent.name);
-          const isSelected = Boolean(task && task.id === selectedTaskId);
-          const isBlocked = status === 'blocked';
-          const isVerifying = status === 'verifying';
-          const isWorking = status === 'working';
-          const isDone = status === 'done';
-          const isPartial = status === 'partial';
-
-          const glowHex =
-            isBlocked
-              ? '#F59E0B'
-              : isVerifying
-                ? '#38BDF8'
-                : isDone
-                  ? '#22C55E'
-                  : accentHex;
-
-          return (
-            <div
-              key={agent.name}
-              className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2"
-              style={{
-                left: placement.x,
-                top: placement.y,
-                width: placement.width,
-                zIndex: Math.round(placement.y) + (isSelected ? 120 : 0),
-              }}
-            >
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectSector(agent.name, task?.id ?? null);
-                }}
-                aria-label={`${shortAgentLabel(agent.name)} sector${task ? `, ${statusStyle?.label}` : ''}`}
-                className={`group relative flex w-full flex-col items-center transition duration-200 focus-visible:outline-none ${
-                  isSelected ? '-translate-y-1.5 scale-[1.04]' : 'hover:-translate-y-1'
-                }`}
-              >
-                {/* Status-colored ambient ground glow */}
-                <span
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute bottom-5 h-20 w-[86%] rounded-full blur-2xl ${
-                    isWorking && !reducedMotion ? 'animate-pulse' : ''
-                  }`}
-                  style={{
-                    backgroundColor: glowHex,
-                    opacity: isSelected ? 0.56 : isBlocked ? 0.52 : isWorking ? 0.42 : 0.24,
-                  }}
-                />
-
-                {/* Soft drop-shadow base */}
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute bottom-4 h-12 w-[78%] rounded-full bg-black/45 blur-md"
-                />
-
-                {/* Verifying animated dashed cyan scan ring ellipse */}
-                {isVerifying && (
-                  <span
-                    aria-hidden="true"
-                    className={`pointer-events-none absolute bottom-2 h-24 w-[96%] rounded-full border-2 border-dashed border-sky-400/90 shadow-[0_0_16px_rgba(56,189,248,0.55)] ${
-                      reducedMotion ? '' : 'animate-pulse'
-                    }`}
-                  />
-                )}
-
-                {/* Partial dashed amber ring */}
-                {isPartial && (
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute bottom-2 h-24 w-[94%] rounded-full border-2 border-dashed border-yellow-400/80"
-                  />
-                )}
-
-                {/* Pulsing amber QUESTIONS beacon pillar when blocked */}
-                {isBlocked && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute -top-24 left-1/2 z-30 flex -translate-x-1/2 flex-col items-center"
-                  >
-                    <span className="animate-beacon whitespace-nowrap rounded-full border border-amber-200/90 bg-amber-500 px-3 py-1 text-[11px] font-bold tracking-wider text-slate-950 shadow-[0_0_24px_rgba(245,158,11,0.85)]">
-                      ? QUESTIONS
-                    </span>
-                    <span
-                      className="mt-1 h-28 w-14 rounded-t-full blur-sm"
-                      style={{
-                        background:
-                          'linear-gradient(180deg, rgba(245, 158, 11, 0.85) 0%, rgba(245, 158, 11, 0.14) 100%)',
-                      }}
-                    />
-                  </div>
-                )}
-
-                {/* Selected highlight halo */}
-                {isSelected && (
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute bottom-2 h-24 w-[98%] rounded-full border-2 shadow-[0_0_20px_rgba(255,255,255,0.35)]"
-                    style={{ borderColor: '#f8fafc' }}
-                  />
-                )}
-
-                {/* Actual Nano Banana transparent PNG cutout (or sleek glass-hex fallback for custom agents) */}
-                {hasCutout ? (
-                  <img
-                    src={renderAsset.cutoutUrl}
-                    alt={renderAsset.alt}
-                    draggable={false}
-                    className="relative z-10 w-full drop-shadow-[0_14px_18px_rgba(0,0,0,0.48)] transition duration-200 group-hover:drop-shadow-[0_20px_24px_rgba(0,0,0,0.58)]"
-                  />
-                ) : (
-                  <div
-                    className="relative z-10 flex h-28 w-36 flex-col items-center justify-center rounded-2xl border border-white/20 bg-[#121822]/85 p-3 text-center shadow-glass backdrop-blur-md"
-                    style={{ boxShadow: `0 0 24px ${accentHex}40` }}
-                  >
-                    <span
-                      className="mb-1.5 h-8 w-8 rounded-lg"
-                      style={{ backgroundColor: accentHex }}
-                    />
-                    <span className="text-[11px] font-semibold text-white">
-                      {shortAgentLabel(agent.name)}
-                    </span>
-                    <span className="text-[9px] uppercase tracking-wider text-slate-400">
-                      Custom Sector
-                    </span>
-                  </div>
-                )}
-
-                {/* Crisp non-overlapping label pill on the front-bottom lip */}
-                <span
-                  className={`relative z-20 -mt-1 inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium shadow-lg backdrop-blur-md transition ${
-                    isSelected
-                      ? 'border-white/70 bg-[#121822]/96 text-white'
-                      : 'border-white/15 bg-[#0e141f]/88 text-slate-100 group-hover:border-white/35'
-                  }`}
-                >
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${isWorking && !reducedMotion ? 'animate-pulse' : ''}`}
-                    style={{ backgroundColor: statusStyle?.dotHex ?? accentHex }}
-                  />
-                  <span>{shortAgentLabel(agent.name)}</span>
-                  {task && isDone && (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-label="Done" />
-                  )}
-                  {task && task.round > 0 && (
-                    <span className="rounded bg-orange-500/25 px-1 font-mono text-[9px] font-semibold text-orange-200">
-                      r{task.round}
-                    </span>
-                  )}
-                </span>
-              </button>
-            </div>
-          );
-        })}
-
-        {/* Animated Nano Banana Worker Bot Cutout Sprites */}
-        {botSprites.map((bot) => (
+      {/* The picture itself. Names, statuses and actions are on the labels below. */}
+      <div ref={stageRef} aria-hidden="true" className="absolute left-0 top-0 isolate" style={{ transformOrigin: '0 0' }}>
+        <Stage sectors={sectors} selectedTaskId={selectedTaskId} reducedMotion={reducedMotion} />
+        {bots.map(({ name, status }) => (
           <div
-            key={`bot-${bot.agent.name}`}
-            className="pointer-events-auto absolute -translate-x-1/2 -translate-y-full"
-            style={{
-              left: bot.x,
-              top: bot.y,
-              width: 44,
-              zIndex: Math.round(bot.y) + 260,
+            key={name}
+            ref={(element) => {
+              if (element) botRefs.current.set(name, element);
+              else botRefs.current.delete(name);
             }}
+            data-agent={name}
+            className="absolute left-0 top-0 cursor-pointer"
           >
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSelectSector(bot.agent.name, bot.task.id);
-              }}
-              aria-label={`${shortAgentLabel(bot.agent.name)} worker bot`}
-              className="relative flex w-full flex-col items-center focus-visible:outline-none"
-            >
-              {/* Tiny amber ? indicator when blocked */}
-              {bot.showQuestion && (
-                <span className="animate-beacon absolute -top-6 rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950 shadow">
-                  ?
-                </span>
-              )}
-
-              {/* Grounded elliptical contact shadow */}
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute -bottom-1 h-2.5 w-8 rounded-full bg-black/50 blur-[2px]"
-              />
-
-              <div className={bot.stateClass}>
-                <img
-                  src={BOT_RENDER.cutoutUrl}
-                  alt={BOT_RENDER.alt}
-                  draggable={false}
-                  className="relative z-10 w-11 drop-shadow-[0_6px_8px_rgba(0,0,0,0.45)]"
-                  style={{
-                    transform: bot.flipX ? 'scaleX(-1)' : undefined,
-                  }}
+            <GroundEllipse
+              width={56}
+              background="radial-gradient(closest-side, rgba(20,8,4,0.7) 30%, rgba(20,8,4,0) 100%)"
+            />
+            <div className="absolute">
+              <Cutout art={BOT_ART} />
+              {(status === 'briefing' || status === 'returning') && (
+                <span
+                  className={`absolute h-3 w-4 rounded-[3px] border ${
+                    status === 'returning'
+                      ? 'border-emerald-100 bg-emerald-400 shadow-[0_0_10px_rgba(16,185,129,0.9)]'
+                      : 'border-cyan-50 bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
+                  }`}
+                  style={{ left: 10, top: -36 }}
                 />
-                {bot.showChip && (
-                  <span
-                    aria-hidden="true"
-                    className={`pointer-events-none absolute bottom-5 z-20 h-3 w-3.5 rounded-[3px] border shadow ${
-                      bot.showChip === 'emerald'
-                        ? 'border-emerald-200 bg-emerald-400/90 shadow-[0_0_10px_rgba(16,185,129,0.9)]'
-                        : 'border-cyan-100 bg-sky-400/90 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
-                    }`}
-                    style={{
-                      left: bot.flipX ? 2 : undefined,
-                      right: bot.flipX ? undefined : 2,
-                    }}
-                  />
-                )}
-              </div>
-            </button>
+              )}
+            </div>
           </div>
         ))}
       </div>
 
-      {/* Compact Zoom / Fit Controls positioned cleanly left of the right sidebar */}
+      <ColonyLabels
+        registry={registry}
+        sectors={sectors}
+        phase={snapshot.session.phase}
+        layout={ART_LABEL_LAYOUT[shape]}
+        selectedTaskId={selectedTaskId}
+        stacked={viewport.width < 768}
+        onSelectSector={onSelectSector}
+        onSelectHub={onResetSelection}
+      />
+
       <div
-        className="pointer-events-auto fixed bottom-4 z-20 flex items-center gap-1 rounded-xl border border-white/12 bg-[#121822]/80 p-1 shadow-glass backdrop-blur-md max-md:right-4"
-        style={{ right: viewport.w >= 768 ? 368 : 16 }}
+        className="absolute z-[2] flex items-center gap-1 rounded-xl border border-white/15 bg-[#121822]/90 p-1 shadow-glass"
+        style={{
+          right: insets.right + (viewport.width < 768 ? 12 : 16),
+          bottom: isBesideCard || insets.bottom === 0 ? 16 : insets.bottom + 8,
+        }}
         role="group"
         aria-label="Diorama zoom controls"
       >
-        <button
-          type="button"
-          onClick={() => zoomBy(0.84)}
-          aria-label="Zoom out diorama"
-          className="rounded-lg p-1.5 text-slate-200 transition hover:bg-white/10 hover:text-white"
-        >
-          <Minus className="h-3.5 w-3.5" />
+        <button type="button" onClick={() => zoomBy(1 / 1.18)} aria-label="Zoom out diorama" className={zoomButton}>
+          <Minus aria-hidden="true" className="h-3.5 w-3.5" />
         </button>
         <button
           type="button"
-          onClick={resetZoom}
+          onClick={() => goTo({ kind: 'overview' }, false)}
           aria-label="Reset diorama zoom"
-          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[10px] font-medium text-slate-200 transition hover:bg-white/10 hover:text-white"
+          className={`inline-flex items-center gap-1 text-[11px] font-medium tabular-nums ${zoomButton}`}
         >
-          <Maximize2 className="h-3 w-3 text-slate-400" />
-          {Math.round(camera.zoom * 100)}%
+          <Maximize2 aria-hidden="true" className="h-3 w-3 text-slate-400" />
+          <span ref={percentRef} className="min-w-[4ch] text-right" />
         </button>
-        <button
-          type="button"
-          onClick={() => zoomBy(1.18)}
-          aria-label="Zoom in diorama"
-          className="rounded-lg p-1.5 text-slate-200 transition hover:bg-white/10 hover:text-white"
-        >
-          <Plus className="h-3.5 w-3.5" />
+        <button type="button" onClick={() => zoomBy(1.18)} aria-label="Zoom in diorama" className={zoomButton}>
+          <Plus aria-hidden="true" className="h-3.5 w-3.5" />
         </button>
       </div>
     </div>

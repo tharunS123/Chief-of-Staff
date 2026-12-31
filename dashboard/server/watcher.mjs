@@ -12,29 +12,41 @@ import {
 } from './redact.mjs';
 import {
   applyAntigravityRecord,
-  createSessionDraft,
   createTailState,
   discoverAntigravityTranscripts,
   readJsonlIncremental,
+  syncWithAgentLogs,
 } from './parsers/antigravity.mjs';
 import {
   buildIdleSnapshot,
   buildSnapshot,
   createEventRingBuffer,
 } from './parsers/builder.mjs';
-import { applyClaudeRecord, discoverClaudeLogs } from './parsers/claude.mjs';
+import { applyClaudeRecord, discoverClaudeLogs, readClaudeAgentActivity } from './parsers/claude.mjs';
 import { loadAgentManifests } from './parsers/frontmatter.mjs';
 import { createGitReader, unavailableGitSummary } from './parsers/git.mjs';
+import { createSessionDraft, lastActivityMs, makeEvent } from './parsers/ledger.mjs';
+import { describeProject } from './parsers/project.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const DEBOUNCE_MS = 120;
 const MANIFEST_RELOAD_INTERVAL_MS = 10000;
+const ACTIVITY_PUSH_INTERVAL_MS = 10000;
 
 export const SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 
-function parseHostPath(watchedRepo, homeDir) {
+function resolveWatchedRepo(watchedRepo) {
   return path.resolve(watchedRepo || process.env.COS_WATCHED_REPO || path.resolve(__dirname, '../..'));
+}
+
+/** The watched repo as configured and, when a symlink is involved, as the logs will spell it. */
+function resolveWatchedRoots(watchedRepo) {
+  try {
+    return Array.from(new Set([watchedRepo, fs.realpathSync(watchedRepo)]));
+  } catch {
+    return [watchedRepo];
+  }
 }
 
 /**
@@ -42,7 +54,8 @@ function parseHostPath(watchedRepo, homeDir) {
  */
 export function createMissionWatcher(options = {}) {
   const homeDir = options.homeDir || os.homedir();
-  const watchedRepo = parseHostPath(options.watchedRepo, homeDir);
+  const watchedRepo = resolveWatchedRepo(options.watchedRepo);
+  const watchedRoots = resolveWatchedRoots(watchedRepo);
   const antigravityRoot = options.antigravityRoot || path.join(homeDir, '.gemini', 'antigravity', 'brain');
   const claudeRoot = options.claudeRoot || path.join(homeDir, '.claude', 'projects');
   const pollIntervalMs = typeof options.pollIntervalMs === 'number' ? options.pollIntervalMs : DEFAULT_POLL_INTERVAL_MS;
@@ -64,6 +77,7 @@ export function createMissionWatcher(options = {}) {
 
   const fsWatchers = new Map(); // dirPath -> FSWatcher
   const listeners = new Set(); // { sessionId: string | null, callback: Function }
+  const peekCache = new Map(); // transcript path -> mentions the watched repo
 
   let manifestAgents = [];
   let manifestWarnings = [];
@@ -88,9 +102,30 @@ export function createMissionWatcher(options = {}) {
    *   ring: EventRingBuffer,
    *   revision: number,
    *   mtimeMs: number,
+   *   conversationId: string | null, // Antigravity only
+   *   sentActivityMs: number,        // newest agent activity already sent to clients
+   *   sentAt: number,                // when that was sent
+   *   unsent: boolean,               // changed while catching up, not sent yet
    * }
    */
   const sessions = new Map();
+
+  function newDraft(fileInfo, source) {
+    return createSessionDraft({
+      id: fileInfo.id,
+      source,
+      filePath: fileInfo.filePath,
+      mtimeMs: fileInfo.mtimeMs,
+      project: { folder: fileInfo.folder ?? null },
+    });
+  }
+
+  function hasListener(sessionId) {
+    for (const listener of listeners) {
+      if (listener.sessionId === null || listener.sessionId === sessionId) return true;
+    }
+    return false;
+  }
 
   function notify(sessionId, payload) {
     if (closed) return;
@@ -152,21 +187,63 @@ export function createMissionWatcher(options = {}) {
   }
 
   function createSessionEntry(fileInfo, source) {
-    const draft = createSessionDraft({
-      id: fileInfo.id,
-      source,
-      filePath: fileInfo.filePath,
-      mtimeMs: fileInfo.mtimeMs,
-    });
     return {
       source,
       filePath: fileInfo.filePath,
+      conversationId: fileInfo.dirName ?? null,
+      sentActivityMs: 0,
+      sentAt: 0,
+      unsent: false,
       tail: createTailState(fileInfo.filePath),
-      draft,
+      draft: newDraft(fileInfo, source),
       ring: createEventRingBuffer(100),
       revision: 1,
       mtimeMs: fileInfo.mtimeMs,
     };
+  }
+
+  /** Session fields that a delta event can't carry. */
+  function sessionHeader(draft) {
+    const { repoName, repoPathRedacted, branch } = describeProject({ draft, watchedRoots, gitSummary, homeDir });
+    const answered = draft.clarifyingAnswers.filter(Boolean).length;
+    return JSON.stringify([draft.label, repoName, repoPathRedacted, branch, draft.clarifyingQuestions.length, answered, draft.tasks.length]);
+  }
+
+  function storeEvents(entry, rawEvents) {
+    return rawEvents.map((event) => redactEvent(entry.ring.push(event, entry.draft.id), { homeDir }));
+  }
+
+  /** Works out how recently each running agent did something, and settles free-text returns. */
+  async function refreshRunningAgents(entry) {
+    const { draft } = entry;
+    let events = [];
+    let latestMs = 0;
+    if (entry.source === 'claude') {
+      for (const [task, mtimeMs] of await readClaudeAgentActivity(entry.filePath, draft)) {
+        task.run.activityMs = Math.max(task.run.activityMs, mtimeMs);
+        latestMs = Math.max(latestMs, mtimeMs);
+      }
+    } else {
+      ({ events, latestMs } = syncWithAgentLogs(draft, findConversation, { homeDir }));
+    }
+
+    const res = { entry, changed: events.length > 0, needsSnapshot: false, emitted: storeEvents(entry, events) };
+    if (latestMs > entry.sentActivityMs && Date.now() - entry.sentAt >= ACTIVITY_PUSH_INTERVAL_MS) {
+      entry.sentActivityMs = latestMs;
+      entry.sentAt = Date.now();
+      res.changed = true;
+      res.needsSnapshot = true;
+    }
+    if (res.changed) entry.revision += 1;
+    return res;
+  }
+
+  function findConversation(conversationId) {
+    if (!conversationId) return null;
+    for (const entry of sessions.values()) {
+      if (entry.conversationId === conversationId) return entry.draft;
+    }
+    return null;
   }
 
   async function processSessionFile(fileInfo, source) {
@@ -183,20 +260,16 @@ export function createMissionWatcher(options = {}) {
 
     const readResult = await readJsonlIncremental(entry.tail);
     if (!readResult.ok) {
-      return { changed: isNew, needsSnapshot: isNew, emitted: [] };
+      return { entry, changed: isNew, needsSnapshot: isNew, emitted: [] };
     }
 
     let needsSnapshot = isNew;
     if (readResult.reset) {
-      entry.draft = createSessionDraft({
-        id: fileInfo.id,
-        source,
-        filePath: fileInfo.filePath,
-        mtimeMs: fileInfo.mtimeMs,
-      });
+      entry.draft = newDraft(fileInfo, source);
       entry.ring.clear();
       needsSnapshot = true;
     }
+    const headerBefore = sessionHeader(entry.draft);
 
     const applyRecord = source === 'claude' ? applyClaudeRecord : applyAntigravityRecord;
     const rawEvents = [];
@@ -215,28 +288,21 @@ export function createMissionWatcher(options = {}) {
         entry.draft.warnings.splice(0, entry.draft.warnings.length - 20);
       }
       rawEvents.push({
-        kind: 'warning',
+        ...makeEvent('warning', msg, new Date().toISOString(), { payload: { skippedLines: readResult.skippedLines }, homeDir }),
         phase: entry.draft.phase,
-        timestamp: new Date().toISOString(),
-        summary: msg,
-        payload: { skippedLines: readResult.skippedLines },
       });
     }
 
-    const emitted = [];
-    if (rawEvents.length > 0) {
-      for (const evtDraft of rawEvents) {
-        const stored = redactEvent(entry.ring.push(evtDraft, entry.draft.id), { homeDir });
-        emitted.push(stored);
-      }
-    }
+    const emitted = storeEvents(entry, rawEvents);
+    // Deltas only carry task fields, so anything about the session itself needs a full snapshot.
+    if (sessionHeader(entry.draft) !== headerBefore) needsSnapshot = true;
 
     const changed = needsSnapshot || readResult.bytesRead > 0 || emitted.length > 0;
     if (changed) {
       entry.revision += 1;
     }
 
-    return { entry, changed, needsSnapshot, emitted };
+    return { entry, changed, needsSnapshot, emitted, bytesRead: readResult.bytesRead };
   }
 
   function buildSessionSnapshot(entry) {
@@ -245,10 +311,13 @@ export function createMissionWatcher(options = {}) {
       manifestAgents,
       gitSummary,
       watchedRepo,
+      watchedRoots,
       homeDir,
       revision: entry.revision,
       recentEvents: entry.ring.getAll(),
-      warnings: manifestWarnings,
+      warnings: entry.tail.remaining > 0
+        ? ['Still reading this session\'s log. Older activity is shown until that finishes.', ...manifestWarnings]
+        : manifestWarnings,
     });
   }
 
@@ -257,6 +326,7 @@ export function createMissionWatcher(options = {}) {
       manifestAgents,
       gitSummary,
       watchedRepo,
+      watchedRoots,
       homeDir,
       revision: idleRevision,
       warnings: manifestWarnings,
@@ -294,8 +364,8 @@ export function createMissionWatcher(options = {}) {
     }
 
     const [agDisc, ccDisc] = await Promise.all([
-      discoverAntigravityTranscripts({ homeDir, antigravityRoot }),
-      discoverClaudeLogs({ homeDir, claudeRoot }),
+      discoverAntigravityTranscripts({ homeDir, antigravityRoot, watchedRoots, peekCache }),
+      discoverClaudeLogs({ homeDir, claudeRoot, watchedRoots }),
     ]);
     if (closed) return;
 
@@ -303,23 +373,13 @@ export function createMissionWatcher(options = {}) {
     sources.claude = ccDisc.status;
 
     const activeIds = new Set();
-    const pendingNotifications = [];
+    const results = [];
 
-    for (const fileInfo of agDisc.files) {
-      activeIds.add(fileInfo.id);
-      const res = await processSessionFile(fileInfo, 'antigravity');
-      if (closed) return;
-      if (res.entry && (res.changed || res.emitted.length > 0)) {
-        pendingNotifications.push(res);
-      }
-    }
-
-    for (const fileInfo of ccDisc.files) {
-      activeIds.add(fileInfo.id);
-      const res = await processSessionFile(fileInfo, 'claude');
-      if (closed) return;
-      if (res.entry && (res.changed || res.emitted.length > 0)) {
-        pendingNotifications.push(res);
+    for (const [source, files] of [['antigravity', agDisc.files], ['claude', ccDisc.files]]) {
+      for (const fileInfo of files) {
+        activeIds.add(fileInfo.id);
+        results.push(await processSessionFile(fileInfo, source));
+        if (closed) return;
       }
     }
 
@@ -328,6 +388,17 @@ export function createMissionWatcher(options = {}) {
       if (!activeIds.has(id)) {
         sessions.delete(id);
       }
+    }
+
+    // A long log is read in bounded chunks. Take the next one right away instead of waiting for the poll,
+    // but only while reading works: a log that can't be read any more must not keep the watcher spinning.
+    if (results.some(({ entry, bytesRead }) => bytesRead > 0 && entry.tail.remaining > 0)) tickQueued = true;
+
+    // Only once every log is read as far as this tick goes: agents' own logs settle their parents' tasks.
+    for (const entry of sessions.values()) {
+      if (entry.tail.remaining > 0) continue;
+      results.push(await refreshRunningAgents(entry));
+      if (closed) return;
     }
 
     if (globalReset) {
@@ -339,26 +410,30 @@ export function createMissionWatcher(options = {}) {
 
     syncWatchers();
 
-    if (globalReset) {
-      if (sessions.size === 0) {
-        notify('idle-roster', { type: 'snapshot', snapshot: buildFallbackIdleSnapshot() });
-      } else {
-        for (const [id, entry] of sessions.entries()) {
-          notify(id, { type: 'snapshot', snapshot: buildSessionSnapshot(entry) });
-        }
-      }
+    if (sessions.size === 0) {
+      if (globalReset) notify('idle-roster', { type: 'snapshot', snapshot: buildFallbackIdleSnapshot() });
       return;
     }
 
-    for (const res of pendingNotifications) {
-      const id = res.entry.draft.id;
-      if (res.needsSnapshot) {
-        notify(id, { type: 'snapshot', snapshot: buildSessionSnapshot(res.entry) });
-      } else if (res.emitted.length > 0) {
-        for (const evt of res.emitted) {
-          notify(id, { type: 'delta', event: evt });
-        }
+    const snapshotFor = new Set(globalReset ? sessions.values() : []);
+    for (const { entry, needsSnapshot, emitted, changed } of results) {
+      if (!sessions.has(entry.draft.id)) continue;
+      if (entry.tail.remaining > 0) {
+        entry.unsent ||= changed; // Half-read history would replay old news as if it were live.
+      } else if (needsSnapshot || entry.unsent) {
+        snapshotFor.add(entry);
+      } else if (!snapshotFor.has(entry)) {
+        for (const event of emitted) notify(entry.draft.id, { type: 'delta', event });
       }
+    }
+    for (const entry of snapshotFor) {
+      if (entry.tail.remaining > 0) {
+        entry.unsent = true;
+        continue;
+      }
+      entry.unsent = false;
+      const id = entry.draft.id;
+      if (hasListener(id)) notify(id, { type: 'snapshot', snapshot: buildSessionSnapshot(entry) });
     }
   }
 
@@ -382,13 +457,26 @@ export function createMissionWatcher(options = {}) {
     return tickInFlight;
   }
 
-  function getSortedSessions() {
-    return Array.from(sessions.values()).sort((a, b) => {
-      const ta = Date.parse(a.draft.updatedAt) || 0;
-      const tb = Date.parse(b.draft.updatedAt) || 0;
-      if (tb !== ta) return tb - ta;
-      return b.mtimeMs - a.mtimeMs;
-    });
+  /** An agent's own conversation is already a task of the session that launched it. */
+  function isAgentConversation(entry) {
+    return Boolean(findConversation(entry.draft.parentConversationId));
+  }
+
+  function lastActiveMs(entry) {
+    // Until a log is read to its end, its last known record is old: go by the file's date.
+    return entry.tail.remaining > 0 ? entry.mtimeMs : lastActivityMs(entry.draft);
+  }
+
+  /** This repo's sessions first, then by last activity. */
+  function listSessions() {
+    return Array.from(sessions.values())
+      .filter((entry) => !isAgentConversation(entry))
+      .map((entry) => ({
+        entry,
+        activeMs: lastActiveMs(entry),
+        project: describeProject({ draft: entry.draft, watchedRoots, gitSummary, homeDir }),
+      }))
+      .sort((a, b) => Number(b.project.isWatchedRepo) - Number(a.project.isWatchedRepo) || b.activeMs - a.activeMs);
   }
 
   const ready = tick().then(() => {
@@ -410,8 +498,8 @@ export function createMissionWatcher(options = {}) {
     },
 
     resolveDefaultSessionId() {
-      const sorted = getSortedSessions();
-      return sorted.length > 0 ? sorted[0].draft.id : null;
+      // The first is this repo's most recent one or, when it has none, the most recent of all.
+      return listSessions()[0]?.entry.draft.id ?? null;
     },
 
     getHealth() {
@@ -423,24 +511,27 @@ export function createMissionWatcher(options = {}) {
           uptimeMs: Date.now() - startTimeMs,
           watchedRepoRedacted: redactPath(watchedRepo, 240, { homeDir }),
           sources: { ...sources },
-          sessionCount: sessions.size,
+          sessionCount: listSessions().length,
         },
         { homeDir },
       );
     },
 
     getSessions() {
-      const sorted = getSortedSessions();
-      const summaries = sorted.map((entry) =>
+      const summaries = listSessions().map(({ entry: { draft, source }, activeMs, project }) =>
         redactSessionSummary(
           {
-            id: entry.draft.id,
-            label: entry.draft.label || entry.draft.id,
-            source: entry.source,
-            phase: entry.draft.phase || 'orient',
-            updatedAt: entry.draft.updatedAt,
-            taskCount: entry.draft.tasks.length,
-            blockedCount: entry.draft.tasks.filter((t) => t.status === 'blocked').length,
+            id: draft.id,
+            label: draft.label,
+            source,
+            phase: draft.phase,
+            updatedAt: new Date(activeMs).toISOString(),
+            taskCount: draft.tasks.length,
+            blockedCount: draft.tasks.filter((t) => t.status === 'blocked').length,
+            repoName: project.repoName,
+            repoPathRedacted: project.repoPathRedacted,
+            branch: project.branch,
+            isWatchedRepo: project.isWatchedRepo,
           },
           { homeDir },
         ),

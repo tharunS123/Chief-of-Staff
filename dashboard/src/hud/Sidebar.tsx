@@ -1,358 +1,340 @@
-import { useState } from 'react';
-import {
-  AlertTriangle,
-  ChevronRight,
-  GitBranch,
-  Layers,
-  PanelRightClose,
-  PanelRightOpen,
-  PlaySquare,
-  Radio,
-} from 'lucide-react';
-import { getAgentAccentHex, shortAgentLabel, STATUS_STYLES } from '../lib/palette';
-import { CHIEF_OF_STAFF_RENDER, getAgentRender } from '../lib/renders';
+import { useRef, type ReactNode } from 'react';
+import { AlertTriangle, FolderGit2, GitBranch, PanelRightClose, PlaySquare, Radio, X } from 'lucide-react';
+import { computeTaskCounts, needsYou } from '../lib/palette';
 import type { MissionStore } from '../lib/useMissionStore';
+import type { JobSize, MissionControlSnapshot, RunSession } from '../types/mission';
+import { trapTab } from './keyboard';
+import type { Breakpoint } from './layout';
+import { NeedsYou } from './NeedsYou';
 import { PhasePipeline } from './PhasePipeline';
 import { ReplayControls } from './ReplayControls';
+import { SessionPicker } from './SessionPicker';
+import { TaskInspector } from './TaskInspector';
+import { TaskList, type TaskListState } from './TaskList';
+import { IconButton, PANEL, SECTION_HEADING } from './ui';
 
 interface SidebarProps {
   store: MissionStore;
+  breakpoint: Breakpoint;
+  /** Too short for its own scrolling middle: the three regions scroll as one. */
+  isShort: boolean;
+  /** The connection banner, when the phone sheet would otherwise cover it. */
+  banner?: ReactNode;
+  isSessionListOpen: boolean;
+  onSessionListOpenChange: (isOpen: boolean) => void;
+  onClose: () => void;
+  onSelectTask: (taskId: string) => void;
+  onOpenDetails: (taskId: string, openerId: string) => void;
 }
 
-export function Sidebar({ store }: SidebarProps) {
-  const [collapsed, setCollapsed] = useState(false);
+const SCENARIO_NAMES: Record<string, string> = {
+  'demo-full-build': 'Full build, 5 tasks',
+  'demo-onboarding': 'Onboarding, 2 tasks',
+};
 
-  const { snapshot, mode, selectedTaskId, showArchived } = store;
-  const { counts, session, agents } = snapshot;
+const JOB_SIZES: Record<JobSize, string> = {
+  question: 'Quick question',
+  small: 'Small job',
+  medium: 'Medium job',
+  large: 'Large job',
+};
 
-  const visibleTasks = snapshot.tasks.filter((task) => showArchived || !task.archived);
-  const archivedCount = snapshot.tasks.length - snapshot.tasks.filter((t) => !t.archived).length;
+const POSITION: Record<Breakpoint, string> = {
+  wide: 'bottom-4 right-4 top-4 w-[360px] rounded-xl',
+  medium: 'bottom-4 right-4 top-[76px] w-[360px] rounded-xl',
+  phone: 'inset-x-0 bottom-0 top-14 rounded-t-xl',
+};
 
-  const activeFrame = store.activeScenario.frames[store.frameIndex]!;
+export function Sidebar({
+  store,
+  breakpoint,
+  isShort,
+  banner,
+  isSessionListOpen,
+  onSessionListOpenChange,
+  onClose,
+  onSelectTask,
+  onOpenDetails,
+}: SidebarProps) {
+  const rootRef = useRef<HTMLElement>(null);
+  const { snapshot, mode, hasData } = store;
+  const { session } = snapshot;
+  const isPhone = breakpoint === 'phone';
+  const listState = getTaskListState(store);
+  const details = store.inspectorOpen ? store.selectedTask : null;
 
-  if (collapsed) {
-    return (
-      <div className="pointer-events-auto fixed right-4 top-4 z-20">
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          aria-label="Expand Mission Control sidebar"
-          className="flex items-center gap-2 rounded-xl border border-white/15 bg-[#121822]/85 px-3 py-2 text-xs font-medium text-slate-100 shadow-glass backdrop-blur-md transition hover:bg-[#1a2230]"
-        >
-          <PanelRightOpen className="h-4 w-4 text-orange-300" />
-          <span>Ledger ({counts.working}/{counts.blocked}/{counts.verifying}/{counts.done})</span>
-        </button>
-      </div>
-    );
-  }
+  const middle = details ? (
+    <TaskInspector
+      key={details.id}
+      task={details}
+      session={session}
+      recentEvents={snapshot.recentEvents}
+      onClose={store.closeInspector}
+    />
+  ) : (
+    <div className="space-y-4 p-3.5">
+      <NeedsYou
+        tasks={snapshot.tasks.filter(needsYou)}
+        source={session.source}
+        onOpenDetails={(taskId) => onOpenDetails(taskId, `needs:${taskId}`)}
+      />
+      <TaskList
+        state={listState}
+        tasks={snapshot.tasks}
+        selectedTaskId={store.selectedTaskId}
+        showArchived={store.showArchived}
+        onToggleArchived={store.toggleShowArchived}
+        onSelect={onSelectTask}
+        onOpenDetails={(taskId) => onOpenDetails(taskId, `row:${taskId}`)}
+        onOpenDemo={() => store.setMode('demo')}
+      />
+      <Request session={session} />
+      <Notices warnings={snapshot.warnings} />
+    </div>
+  );
 
   return (
     <aside
-      aria-label="Mission Control sidebar"
-      className="pointer-events-auto fixed bottom-4 right-4 top-4 z-20 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#101620]/84 shadow-glass backdrop-blur-md"
+      ref={rootRef}
+      aria-label="Colony status"
+      {...(isPhone ? { role: 'dialog', 'aria-modal': true } : {})}
+      onKeyDown={isPhone ? (event) => rootRef.current && trapTab(event, rootRef.current) : undefined}
+      className={`fixed z-30 overflow-hidden ${PANEL} ${POSITION[breakpoint]}`}
     >
-      {/* Top Bar + Counters */}
-      <div className="border-b border-white/10 p-3.5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Layers className="h-4 w-4 text-orange-400" />
-            <span className="text-xs font-semibold uppercase tracking-[0.12em] text-slate-200">
-              Colony Status
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setCollapsed(true)}
-            aria-label="Collapse Mission Control sidebar"
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
-          >
-            <PanelRightClose className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* 4 live counters bound to snapshot.counts */}
-        <div className="mt-3 grid grid-cols-4 gap-1.5" role="status" aria-label="Task status counters">
-          <CounterTile label="Working" value={counts.working} accentClass="text-blue-300 border-blue-400/25 bg-blue-500/10" />
-          <CounterTile label="Blocked" value={counts.blocked} accentClass="text-amber-300 border-amber-400/30 bg-amber-500/12" />
-          <CounterTile label="Verify" value={counts.verifying} accentClass="text-sky-300 border-sky-400/25 bg-sky-500/10" />
-          <CounterTile label="Done" value={counts.done} accentClass="text-emerald-300 border-emerald-400/25 bg-emerald-500/10" />
-        </div>
-      </div>
-
-      {/* Scrollable Body */}
-      <div className="colony-scroll flex-1 space-y-4 overflow-y-auto p-3.5">
-        {/* Mode Switch */}
-        <div
-          className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-[#0d1117]/70 p-1"
-          role="tablist"
-          aria-label="Data mode"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'demo'}
-            onClick={() => store.setMode('demo')}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11px] font-semibold transition ${
-              mode === 'demo'
-                ? 'bg-orange-500 text-white shadow'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            <PlaySquare className="h-3.5 w-3.5" />
-            Demo Replay
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'live'}
-            onClick={() => store.setMode('live')}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11px] font-semibold transition ${
-              mode === 'live'
-                ? 'bg-emerald-500/90 text-slate-950 shadow'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            <Radio className="h-3.5 w-3.5" />
-            Live Watcher
-          </button>
-        </div>
-
-        {/* Scenario / Session Selector + Repo Chip */}
-        <div className="space-y-2">
-          <label
-            htmlFor="mission-selector"
-            className="block text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400"
-          >
-            {mode === 'demo' ? 'Scenario' : 'Live Session'}
-          </label>
-
-          {mode === 'demo' ? (
-            <select
-              id="mission-selector"
-              value={store.selectedScenarioId}
-              onChange={(e) => store.selectScenario(e.target.value)}
-              className="w-full rounded-xl border border-white/12 bg-[#0d1117]/85 px-3 py-2 text-xs font-medium text-slate-100 transition hover:border-white/25"
+      <div className={isShort ? 'colony-scroll h-full overflow-y-auto' : 'flex h-full flex-col'}>
+        <div className="relative z-10 shrink-0 space-y-3 border-b border-hud-line p-3.5">
+          <div className="-my-1 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-white">Colony status</h2>
+            <IconButton
+              label={isPhone ? 'Close tasks' : 'Hide sidebar'}
+              data-focus-id="sidebar-close"
+              onClick={onClose}
+              className="-mr-1.5"
             >
-              {store.scenarios.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.shortLabel} — {s.label}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <select
-              id="mission-selector"
-              value={store.selectedSessionId ?? ''}
-              onChange={(e) => store.selectSession(e.target.value)}
-              disabled={store.sessions.length === 0}
-              className="w-full rounded-xl border border-white/12 bg-[#0d1117]/85 px-3 py-2 text-xs font-medium text-slate-100 transition hover:border-white/25 disabled:opacity-60"
-            >
-              {store.sessions.length === 0 ? (
-                <option value="">No active sessions detected</option>
+              {isPhone ? (
+                <X aria-hidden="true" className="h-4 w-4" />
               ) : (
-                store.sessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.label} ({s.taskCount} tasks)
-                  </option>
-                ))
+                <PanelRightClose aria-hidden="true" className="h-4 w-4" />
               )}
-            </select>
-          )}
-
-          {/* Redacted repo/branch chip with hub thumbnail */}
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1.5 text-[10px]">
-            <div className="flex min-w-0 items-center gap-2">
-              <img
-                src={CHIEF_OF_STAFF_RENDER.src}
-                alt=""
-                aria-hidden="true"
-                className="h-5 w-5 shrink-0 rounded-md border border-purple-400/40 object-cover"
-              />
-              <span className="truncate font-mono text-slate-300" title={session.repoPathRedacted}>
-                {session.repoPathRedacted}
-              </span>
-            </div>
-            {session.git.available && session.git.branch ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded bg-white/10 px-1.5 py-0.5 font-mono text-orange-200">
-                <GitBranch className="h-2.5 w-2.5" />
-                {session.git.branch}
-              </span>
-            ) : (
-              <span className="shrink-0 font-mono text-slate-500">no git</span>
-            )}
+            </IconButton>
           </div>
+          {banner}
+          <Counters tasks={hasData ? snapshot.tasks : null} />
+          <ModeSwitch mode={mode} onChange={store.setMode} />
+          {mode === 'demo' ? (
+            <ScenarioPicker store={store} />
+          ) : (
+            <>
+              <SessionPicker
+                sessions={store.sessions}
+                selectedSessionId={store.selectedSessionId}
+                status={store.sessionsStatus}
+                emptyText={getEmptyPickerText(store)}
+                isOpen={isSessionListOpen}
+                onOpenChange={onSessionListOpenChange}
+                onChoose={(sessionId) => {
+                  const isCurrent = sessionId === store.selectedSessionId;
+                  if (!isCurrent || store.connectionState !== 'live') store.selectSession(sessionId);
+                }}
+                onRefresh={() => void store.refreshSessions()}
+              />
+              {hasData && <ProjectAndBranch session={session} />}
+            </>
+          )}
         </div>
 
-        {/* 7-Phase Pipeline Strip */}
-        <PhasePipeline currentPhase={session.phase} />
+        <div className={isShort ? '' : 'colony-scroll min-h-0 flex-1 overflow-y-auto'}>{middle}</div>
 
-        {/* Demo Replay Playback Controls */}
-        {mode === 'demo' && (
-          <ReplayControls
-            isPlaying={store.isPlaying}
-            speed={store.replaySpeed}
-            frameIndex={store.frameIndex}
-            frameCount={store.frameCount}
-            frameLabel={activeFrame.label}
-            frameCaption={activeFrame.caption}
-            onTogglePlay={store.togglePlay}
-            onSetSpeed={store.setReplaySpeed}
-            onRestart={store.restartReplay}
-            onScrub={store.setFrameIndex}
-          />
-        )}
-
-        {/* Warnings */}
-        {snapshot.warnings.length > 0 && (
-          <div className="rounded-xl border border-amber-400/25 bg-amber-500/10 p-2.5 text-[11px] text-amber-100">
-            <div className="flex items-center gap-1.5 font-semibold text-amber-200">
-              <AlertTriangle className="h-3.5 w-3.5" />
-              {snapshot.warnings.length} Notice{snapshot.warnings.length === 1 ? '' : 's'}
-            </div>
-            <p className="mt-1 text-amber-100/80">{snapshot.warnings[snapshot.warnings.length - 1]}</p>
+        {!details && (
+          <div className="shrink-0 space-y-3 border-t border-hud-line p-3.5">
+            <PhasePipeline
+              currentPhase={hasData && listState !== 'no-sessions' ? session.phase : null}
+            />
+            {mode === 'demo' && <DemoReplayControls store={store} />}
           </div>
         )}
-
-        {/* THREADS / LEDGER */}
-        <section aria-label="Tasks ledger" className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
-              Threads / Ledger ({visibleTasks.length})
-            </span>
-            {archivedCount > 0 && (
-              <button
-                type="button"
-                onClick={store.toggleShowArchived}
-                className="text-[10px] font-medium text-orange-300 transition hover:text-orange-200"
-              >
-                {showArchived ? 'Hide archived' : `Show archived (${archivedCount})`}
-              </button>
-            )}
-          </div>
-
-          {store.isInitialLoading && mode === 'live' ? (
-            <div className="space-y-2" aria-label="Loading tasks">
-              {[0, 1, 2].map((i) => (
-                <div
-                  key={i}
-                  className="h-14 animate-pulse rounded-xl border border-white/8 bg-white/[0.04]"
-                />
-              ))}
-            </div>
-          ) : visibleTasks.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-white/15 bg-white/[0.02] p-4 text-center">
-              <p className="text-xs font-medium text-slate-300">No tasks in this frame yet</p>
-              <p className="mt-1 text-[11px] text-slate-500">
-                {mode === 'demo'
-                  ? 'Advance the scrubber or press Play to watch Chief of Staff plan and delegate.'
-                  : 'Waiting for Chief of Staff to create a task ledger.'}
-              </p>
-            </div>
-          ) : (
-            <ul className="space-y-1.5">
-              {visibleTasks.map((task) => {
-                const agent = agents.find((a) => a.name === task.agentName) ?? null;
-                const accentHex = agent ? getAgentAccentHex(agent) : '#94A3B8';
-                const statusStyle = STATUS_STYLES[task.status];
-                const renderAsset = getAgentRender(task.agentName);
-                const isSelected = task.id === selectedTaskId;
-
-                return (
-                  <li key={task.id}>
-                    <button
-                      type="button"
-                      onClick={() => store.selectTask(task.id, { focus: true })}
-                      className={`group flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition ${
-                        isSelected
-                          ? 'border-orange-400/60 bg-orange-500/12 shadow'
-                          : 'border-white/8 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]'
-                      } ${task.archived ? 'opacity-60' : ''}`}
-                    >
-                      <div className="relative h-8 w-8 shrink-0">
-                        <img
-                          src={renderAsset.src}
-                          alt=""
-                          aria-hidden="true"
-                          className="h-8 w-8 rounded-lg border object-cover"
-                          style={{ borderColor: `${accentHex}66` }}
-                        />
-                        <span
-                          className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[#101620]"
-                          style={{ backgroundColor: statusStyle.dotHex }}
-                          title={statusStyle.label}
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-medium text-slate-100 group-hover:text-white">
-                            {task.title}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                          <span
-                            className="inline-block h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: accentHex }}
-                          />
-                          <span className="text-slate-400">{shortAgentLabel(task.agentName)}</span>
-                          <span className="text-slate-600">·</span>
-                          <span className="font-mono text-slate-400">
-                            {task.deliverables.length} file{task.deliverables.length === 1 ? '' : 's'}
-                          </span>
-                          {task.round > 0 && (
-                            <span className="rounded bg-orange-500/20 px-1 py-0 font-mono text-[9px] font-semibold text-orange-200">
-                              r{task.round}
-                            </span>
-                          )}
-                          {task.escalated && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-rose-500/25 px-1 py-0 text-[9px] font-bold text-rose-200">
-                              <AlertTriangle className="h-2.5 w-2.5" />
-                              ESC
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <ChevronRight
-                        className={`h-3.5 w-3.5 shrink-0 transition ${
-                          isSelected ? 'text-orange-300' : 'text-slate-500 group-hover:text-slate-300'
-                        }`}
-                      />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-
-        {/* Prompt snippet */}
-        <section className="rounded-xl border border-white/8 bg-[#0d1117]/60 p-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
-            Session Prompt · {session.jobSize} · max {session.activeAgentCount} active
-          </div>
-          <p className="mt-1 line-clamp-3 text-[11px] leading-relaxed text-slate-300">
-            {session.prompt}
-          </p>
-        </section>
       </div>
     </aside>
   );
 }
 
-function CounterTile({
-  label,
-  value,
-  accentClass,
-}: {
-  label: string;
-  value: number;
-  accentClass: string;
-}) {
+function getTaskListState(store: MissionStore): TaskListState {
+  if (!store.hasData) return store.connectionState === 'loading' ? 'loading' : 'unavailable';
+  if (store.snapshot.tasks.length > 0) return 'ready';
+  if (store.mode === 'demo') return 'no-tasks-demo';
+  const sources = store.watcherHealth?.sources;
+  const hasNoLogs = sources?.claude === 'missing' && sources.antigravity === 'missing';
+  return store.sessions.length === 0 || hasNoLogs ? 'no-sessions' : 'no-tasks-live';
+}
+
+function getEmptyPickerText({ hasData, connectionState }: MissionStore): string {
+  if (hasData) return 'No sessions yet';
+  return connectionState === 'loading' ? 'Loading…' : 'No data';
+}
+
+/** Null means there is nothing to count yet, which is not the same as zero. */
+function Counters({ tasks }: { tasks: MissionControlSnapshot['tasks'] | null }) {
+  const counts = tasks ? computeTaskCounts(tasks) : null;
+  const tiles = [
+    { label: 'Blocked', value: counts?.blocked, active: 'border-amber-400/50 bg-amber-500/15 text-amber-200' },
+    {
+      label: 'Working',
+      value: counts?.working,
+      active: 'border-blue-400/40 bg-blue-500/15 text-blue-200',
+      hint: 'Includes tasks being briefed or reporting back.',
+    },
+    { label: 'Verifying', value: counts?.verifying, active: 'border-sky-400/40 bg-sky-500/15 text-sky-200' },
+    { label: 'Queued', value: counts?.queued, active: 'border-slate-400/40 bg-slate-500/15 text-slate-200' },
+    {
+      label: 'Done',
+      value: counts?.done,
+      active: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
+      hint: 'Includes partly finished tasks.',
+    },
+  ];
+
   return (
-    <div className={`rounded-xl border px-2 py-1.5 text-center ${accentClass}`}>
-      <div className="font-mono text-base font-bold leading-none tabular-nums">{value}</div>
-      <div className="mt-1 text-[9px] font-semibold uppercase tracking-wider opacity-85">
-        {label}
-      </div>
+    <dl className="grid grid-cols-5 gap-1.5">
+      {tiles.map(({ label, value, active, hint }) => (
+        <div
+          key={label}
+          title={hint}
+          className={`flex flex-col-reverse rounded-lg border px-0.5 py-1.5 text-center ${
+            value ? active : 'border-hud-line text-slate-400'
+          }`}
+        >
+          <dt className="mt-0.5 text-[11px] font-medium leading-4">{label}</dt>
+          <dd className="text-lg font-bold leading-5 tabular-nums">{value ?? '–'}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function ModeSwitch({
+  mode,
+  onChange,
+}: {
+  mode: MissionStore['mode'];
+  onChange: MissionStore['setMode'];
+}) {
+  const options = [
+    { id: 'demo', label: 'Demo Replay', Icon: PlaySquare, active: 'bg-orange-500 text-slate-950' },
+    { id: 'live', label: 'Live Watcher', Icon: Radio, active: 'bg-emerald-500 text-slate-950' },
+  ] as const;
+
+  return (
+    <div role="group" aria-label="Data source" className="grid grid-cols-2 gap-1 rounded-lg bg-hud-sunken p-1">
+      {options.map(({ id, label, Icon, active }) => (
+        <button
+          key={id}
+          type="button"
+          aria-pressed={mode === id}
+          onClick={() => mode !== id && onChange(id)}
+          className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-semibold transition ${
+            mode === id ? active : 'text-slate-300 hover:bg-hud-raised hover:text-white'
+          }`}
+        >
+          <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+          {label}
+        </button>
+      ))}
     </div>
+  );
+}
+
+function ScenarioPicker({ store }: { store: MissionStore }) {
+  // The scenario the app opens with comes first.
+  const scenarios = [...store.scenarios].sort((a, b) => b.totalAgentRuns - a.totalAgentRuns);
+  return (
+    <div>
+      <label htmlFor="scenario-select" className="mb-1 block text-xs font-medium text-slate-300">
+        Scenario
+      </label>
+      <select
+        id="scenario-select"
+        aria-describedby="scenario-help"
+        value={store.selectedScenarioId}
+        onChange={(event) => store.selectScenario(event.target.value)}
+        className="h-10 w-full rounded-lg border border-hud-line-strong bg-hud-sunken px-2.5 text-[13px] font-medium text-slate-100 transition hover:border-slate-400"
+      >
+        {scenarios.map((scenario) => (
+          <option key={scenario.id} value={scenario.id}>
+            {SCENARIO_NAMES[scenario.id] ?? scenario.label}
+          </option>
+        ))}
+      </select>
+      <p id="scenario-help" className="mt-1 text-[11px] leading-4 text-slate-400">
+        Sample data. Switch to Live Watcher to see your own sessions.
+      </p>
+    </div>
+  );
+}
+
+function ProjectAndBranch({ session }: { session: RunSession }) {
+  const branch = session.git.branch ?? 'No Git branch';
+  return (
+    <div className="space-y-1 text-xs">
+      {session.repoName && (
+        <p title={session.repoPathRedacted || session.repoName} className="flex gap-2 text-slate-100">
+          <FolderGit2 aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <span className="sr-only">Project:</span>
+          <span className="line-clamp-2 min-w-0 break-words font-medium">{session.repoName}</span>
+        </p>
+      )}
+      <p title={branch} className="flex gap-2 text-slate-300">
+        <GitBranch aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0 text-slate-400" />
+        <span className="sr-only">Branch:</span>
+        <span className="line-clamp-2 min-w-0 break-all font-mono text-[11px] leading-4">{branch}</span>
+      </p>
+    </div>
+  );
+}
+
+function Request({ session }: { session: RunSession }) {
+  // The watcher strips the command from real requests; the sample ones still start with it.
+  const text = session.prompt.replace(/^\/chief-of-staff\s+/, '').trim();
+  if (text === '') return null;
+  return (
+    <section>
+      <h3 className={SECTION_HEADING}>Request · {JOB_SIZES[session.jobSize]}</h3>
+      <p title={text} className="mt-1.5 line-clamp-6 break-words text-xs leading-relaxed text-slate-300">
+        {text}
+      </p>
+    </section>
+  );
+}
+
+function Notices({ warnings }: { warnings: ReadonlyArray<string> }) {
+  const latest = warnings[warnings.length - 1];
+  if (!latest) return null;
+  return (
+    <p className="flex gap-2 text-xs leading-relaxed text-slate-300">
+      <AlertTriangle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+      <span className="min-w-0 break-words">
+        <strong className="font-semibold text-slate-100">
+          {warnings.length === 1 ? '1 notice.' : `${warnings.length} notices.`}
+        </strong>{' '}
+        Latest: {latest}
+      </span>
+    </p>
+  );
+}
+
+function DemoReplayControls({ store }: { store: MissionStore }) {
+  const frame = store.activeScenario.frames[store.frameIndex]!;
+  return (
+    <ReplayControls
+      isPlaying={store.isPlaying}
+      speed={store.replaySpeed}
+      frameIndex={store.frameIndex}
+      frameCount={store.frameCount}
+      frameLabel={frame.label}
+      frameCaption={frame.caption}
+      onTogglePlay={store.togglePlay}
+      onSetSpeed={store.setReplaySpeed}
+      onRestart={store.restartReplay}
+      onScrub={store.setFrameIndex}
+    />
   );
 }

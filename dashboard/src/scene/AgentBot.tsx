@@ -2,11 +2,15 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { getAgentAccentHex } from '../lib/palette';
-import { getSectorWorldPosition, sampleArcPoint } from './hexMath';
+import { sampleArcPoint } from './hexMath';
+import type { GroundPoint } from './placement';
 import type { AgentSpec, TaskNode } from '../types/mission';
 
 interface AgentBotProps {
   agent: AgentSpec;
+  place: GroundPoint;
+  /** Offsets the walk cycle and parking spot so bots don't overlap or move in lockstep. */
+  phase: number;
   task: TaskNode | null;
   isSelected: boolean;
   reducedMotion: boolean;
@@ -15,6 +19,8 @@ interface AgentBotProps {
 
 export function AgentBot({
   agent,
+  place,
+  phase,
   task,
   isSelected,
   reducedMotion,
@@ -25,14 +31,15 @@ export function AgentBot({
   const rightLegRef = useRef<THREE.Mesh>(null);
   const pipGroupRef = useRef<THREE.Group>(null);
 
-  const sectorPos = useMemo(() => getSectorWorldPosition(agent.sectorIndex), [agent.sectorIndex]);
+  const sectorPos = useMemo<[number, number, number]>(() => [place.x, 0, place.z], [place]);
   const accentHex = getAgentAccentHex(agent);
   const status = task?.status ?? 'queued';
 
   const landerParkPos = useMemo<[number, number, number]>(() => {
-    const angle = (agent.sectorIndex * Math.PI * 2) / 8;
+    // Park beside the lander on the side this bot will leave from.
+    const angle = Math.atan2(sectorPos[2], sectorPos[0]);
     return [Math.cos(angle) * 1.65, 0.34, Math.sin(angle) * 1.65];
-  }, [agent.sectorIndex]);
+  }, [sectorPos]);
 
   const sectorBayPos = useMemo<[number, number, number]>(() => {
     return [sectorPos[0] + 0.72, 0.32, sectorPos[2] + 0.76];
@@ -75,7 +82,7 @@ export function AgentBot({
   useFrame((state) => {
     const group = rootRef.current;
     if (!group) return;
-    const t = state.clock.elapsedTime + agent.sectorIndex * 0.73;
+    const t = state.clock.elapsedTime + phase * 0.73;
 
     let x = landerParkPos[0];
     let y = landerParkPos[1];
@@ -167,6 +174,7 @@ export function AgentBot({
         position={landerParkPos}
         scale={isSelected ? 1.18 : 1.04}
         onClick={(e) => {
+          if (e.delta > 4) return;
           e.stopPropagation();
           onSelect(agent.name, task?.id ?? null);
         }}

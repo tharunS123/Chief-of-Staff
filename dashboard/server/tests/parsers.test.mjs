@@ -5,7 +5,6 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
   applyAntigravityRecord,
-  createSessionDraft,
   createTailState,
   readJsonlIncremental,
 } from '../parsers/antigravity.mjs';
@@ -13,6 +12,7 @@ import { buildSnapshot, createEventRingBuffer } from '../parsers/builder.mjs';
 import { applyClaudeRecord, discoverClaudeLogs } from '../parsers/claude.mjs';
 import { loadAgentManifests, parseFrontmatter } from '../parsers/frontmatter.mjs';
 import { createGitReader } from '../parsers/git.mjs';
+import { createSessionDraft } from '../parsers/ledger.mjs';
 
 const tempDirs = [];
 
@@ -144,7 +144,7 @@ describe('antigravity.mjs incremental JSONL tailing & tool mapping', () => {
     assert.equal(r3.records[0].content, 'restarted');
   });
 
-  it('maps invoke_subagent, QUESTIONS, REPORT BACK, send_back, and round >= 2 escalation', () => {
+  it('maps invoke_subagent, QUESTIONS, REPORT BACK, send_back, and escalation of an agent still blocked in round 2', () => {
     const draft = createSessionDraft({
       id: 'ag-test0001',
       source: 'antigravity',
@@ -227,7 +227,18 @@ describe('antigravity.mjs incremental JSONL tailing & tool mapping', () => {
     assert.equal(draft.tasks[0].status, 'working');
     assert.equal(e4[0].kind, 'send_back');
 
-    // 5. Second corrective send_back -> round 2, escalated = true, status = blocked
+    // 5. A message to an agent that is still working joins its round
+    applyAntigravityRecord(draft, {
+      created_at: '2026-12-31T01:00:17Z',
+      tool_calls: [{ name: 'send_message', args: { Recipient: 'sub-111', Message: 'Please fix the port too.' } }],
+    });
+    assert.equal(draft.tasks[0].round, 1);
+    applyAntigravityRecord(draft, {
+      created_at: '2026-12-31T01:00:18Z',
+      tool_calls: [{ name: 'send_message', args: { Recipient: 'parent', Message: 'STATUS: partial' } }],
+    });
+
+    // 6. Second send_back -> round 2, which is work in progress until the agent comes back blocked
     const e5 = applyAntigravityRecord(draft, {
       created_at: '2026-12-31T01:00:20Z',
       tool_calls: [
@@ -241,11 +252,17 @@ describe('antigravity.mjs incremental JSONL tailing & tool mapping', () => {
       ],
     });
     assert.equal(draft.tasks[0].round, 2);
+    assert.equal(draft.tasks[0].escalated, false);
+    assert.equal(draft.tasks[0].status, 'working');
+    assert.equal(e5[0].kind, 'send_back');
+    applyAntigravityRecord(draft, {
+      created_at: '2026-12-31T01:00:25Z',
+      tool_calls: [{ name: 'send_message', args: { Recipient: 'parent', Message: 'STATUS: blocked\nQUESTIONS:\n- Is IPv6 required?' } }],
+    });
     assert.equal(draft.tasks[0].escalated, true);
     assert.equal(draft.tasks[0].status, 'blocked');
-    assert.equal(e5[0].kind, 'send_back');
 
-    // 6. Verify builder reconciles unknown agentName with tier: 'other', color: 'slate'
+    // 7. Verify builder reconciles unknown agentName with tier: 'other', color: 'slate'
     const snapshot = buildSnapshot({
       draft,
       manifestAgents: [],
@@ -317,7 +334,7 @@ describe('claude.mjs & git.mjs', () => {
     assert.equal(draft.tasks.length, 1);
     assert.equal(draft.tasks[0].agentName, 'ux-designer');
     assert.equal(draft.clarifyingQuestions[0], 'Target macOS version?');
-    assert.equal(events.length, 2);
+    assert.deepEqual(events.map((e) => e.kind), ['agent_dispatched', 'question_raised', 'phase_changed']);
   });
 
   it('returns unavailable git summary for a non-git directory', async () => {

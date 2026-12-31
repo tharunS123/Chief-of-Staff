@@ -1,789 +1,605 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Html } from '@react-three/drei';
-import { useFrame } from '@react-three/fiber';
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
 import * as THREE from 'three';
-import { getAgentAccentHex, shortAgentLabel, STATUS_STYLES } from '../lib/palette';
+import { getAgentAccentHex } from '../lib/palette';
+import { BOT_ART, getSectorArt, HUB_ART, type ArtQuad } from './artMetrics';
+import { createBotPose, samplePath, updateBotPose } from './botMotion';
+import type { ColonySector } from './colonyModel';
+import { HUB_BASE_WIDTH, SECTOR_BASE_WIDTH, type GroundPoint } from './placement';
 import {
-  ALL_RENDERS,
-  BOT_RENDER,
-  CHIEF_OF_STAFF_RENDER,
-  getAgentRender,
-  hasCustomAgentCutout,
-} from '../lib/renders';
-import { HEX_RADIUS, getSectorWorldPosition, sampleArcPoint } from './hexMath';
-import type { AgentSpec, TaskNode, WorkflowPhase } from '../types/mission';
+  createBeamMaterial,
+  createBlobShadowMaterial,
+  createClayMaterial,
+  createDustMaterial,
+  createGhostMaterial,
+  createPathMaterial,
+  createScanMaterial,
+  createSectorDecalMaterial,
+  createSpriteMaterial,
+  DECAL_EXTENT,
+  displayColor,
+  orbitDistance,
+  sceneTime,
+  setRingStyle,
+  useDisposable,
+  type RingStyle,
+} from './sceneShaders';
+import { getStatusColor } from './statusLook';
+import type { CutoutTextures } from './useCutoutTextures';
+import type { TaskStatus } from '../types/mission';
 
-/**
- * Natural aspect ratios (width / height) of the verified transparent PNG cutouts
- * in `dashboard/public/renders/cutouts/` so billboard planes never stretch.
- */
-export const CUTOUT_ASPECT_RATIOS: Readonly<Record<string, number>> = {
-  '/renders/cutouts/chief-of-staff-lander.png': 800 / 697,
-  '/renders/cutouts/agent-bot.png': 311 / 512,
-  '/renders/cutouts/ux-designer.png': 800 / 653,
-  '/renders/cutouts/design-systems.png': 800 / 569,
-  '/renders/cutouts/systems-architect.png': 800 / 686,
-  '/renders/cutouts/data-architect.png': 800 / 707,
-  '/renders/cutouts/frontend-developer.png': 800 / 644,
-  '/renders/cutouts/swift-macos-engineer.png': 794 / 766,
-  '/renders/cutouts/voice-ai-engineer.png': 778 / 752,
-  '/renders/cutouts/privacy-engineer.png': 800 / 679,
-};
+/** Where the camera looks from, refreshed once per frame. Everything upright turns to match. */
+const view = { yaw: 0, pitch: 0 };
 
-export function getCutoutAspectRatio(cutoutUrl: string): number {
-  return CUTOUT_ASPECT_RATIOS[cutoutUrl] ?? 1.15;
+/** A press that travels further than this many px is a drag, not a click. */
+const CLICK_SLOP_PX = 4;
+
+/** Draw order. Uprights share one level and are sorted by distance, like cards on a stage. */
+const ORDER = { decal: 2, path: 3, upright: 10 } as const;
+
+const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+const scratch = new THREE.Vector3();
+
+/** Height over width of a flat circle in the artwork. */
+const PAINTED_SLOPE = 0.55;
+
+/** For lights and shadows: they spread well past the building and shouldn't catch clicks. */
+const ignorePointer = () => null;
+
+/** Advances the shared clock and view angles before anything else draws. */
+export function SceneDriver({ reducedMotion }: { reducedMotion: boolean }) {
+  useFrame((state, delta) => {
+    // Parked mid-beat when motion is reduced, so pulsing lights rest at a visible level.
+    if (reducedMotion) sceneTime.value = 0.12;
+    else sceneTime.value += Math.min(delta, 0.05);
+    euler.setFromQuaternion(state.camera.quaternion);
+    view.yaw = euler.y;
+    view.pitch = euler.x;
+    const controls = state.controls as { target?: THREE.Vector3 } | null;
+    if (controls?.target) orbitDistance.value = state.camera.position.distanceTo(controls.target);
+  }, -0.4);
+  return null;
 }
 
-export function getAllCutoutUrls(): string[] {
-  return ALL_RENDERS.map((r) => r.cutoutUrl);
+function useFacing() {
+  const ref = useRef<THREE.Group>(null);
+  useFrame(() => {
+    if (ref.current) ref.current.rotation.y = view.yaw;
+  });
+  return ref;
 }
 
-/**
- * Loads all 10 transparent PNG cutouts once via THREE.TextureLoader,
- * configures crisp SRGB filtering, and disposes every texture on unmount.
- */
-export function useCutoutTextures(): ReadonlyMap<string, THREE.Texture> {
-  const [textures, setTextures] = useState<ReadonlyMap<string, THREE.Texture>>(() => new Map());
+const masks = new WeakMap<THREE.Texture, Uint8ClampedArray | null>();
+const MASK_SIZE = 64;
 
-  useEffect(() => {
-    let active = true;
-    const loader = new THREE.TextureLoader();
-    const loaded = new Map<string, THREE.Texture>();
-    const urls = getAllCutoutUrls();
-
-    const finishOne = (url: string, tex: THREE.Texture) => {
-      if (!active) {
-        tex.dispose();
-        return;
-      }
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.minFilter = THREE.LinearMipmapLinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.anisotropy = 4;
-      tex.generateMipmaps = true;
-      tex.needsUpdate = true;
-      loaded.set(url, tex);
-      setTextures(new Map(loaded));
-    };
-
-    for (const url of urls) {
-      loader.load(
-        url,
-        (tex) => finishOne(url, tex),
-        undefined,
-        () => {
-          // Non-fatal fallback: custom glass pod or silhouette placeholder renders cleanly.
-        },
-      );
-    }
-
-    return () => {
-      active = false;
-      for (const tex of loaded.values()) {
-        tex.dispose();
-      }
-      loaded.clear();
-    };
-  }, []);
-
-  return textures;
-}
-
-/**
- * Reusable soft radial contact shadow disc texture (zero harsh edges).
- */
-export function useContactShadowTexture(): THREE.CanvasTexture {
-  const tex = useMemo(() => {
+/** Is the picture painted at this spot? Lets clicks fall through a cutout's empty corners. */
+function isPainted(texture: THREE.Texture, uv: THREE.Vector2): boolean {
+  let mask = masks.get(texture);
+  if (mask === undefined) {
     const canvas = document.createElement('canvas');
-    canvas.width = 128;
-    canvas.height = 128;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.clearRect(0, 0, 128, 128);
-      const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
-      grad.addColorStop(0, 'rgba(18, 8, 2, 0.58)');
-      grad.addColorStop(0.55, 'rgba(28, 12, 4, 0.30)');
-      grad.addColorStop(1, 'rgba(28, 12, 4, 0.0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(64, 64, 62, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    const canvasTex = new THREE.CanvasTexture(canvas);
-    canvasTex.colorSpace = THREE.SRGBColorSpace;
-    canvasTex.needsUpdate = true;
-    return canvasTex;
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      tex.dispose();
-    };
-  }, [tex]);
-
-  return tex;
+    canvas.width = MASK_SIZE;
+    canvas.height = MASK_SIZE;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    context?.drawImage(texture.image as CanvasImageSource, 0, 0, MASK_SIZE, MASK_SIZE);
+    mask = context?.getImageData(0, 0, MASK_SIZE, MASK_SIZE).data ?? null;
+    masks.set(texture, mask);
+  }
+  if (!mask) return true;
+  const x = Math.min(MASK_SIZE - 1, Math.floor(uv.x * MASK_SIZE));
+  const y = Math.min(MASK_SIZE - 1, Math.floor((1 - uv.y) * MASK_SIZE));
+  return mask[(y * MASK_SIZE + x) * 4 + 3]! > 40;
 }
 
-/**
- * Warm drifting 3D Mars dust motes for rich HD-2D parallax depth when orbiting.
- */
-export function DustMotes3D({ reducedMotion }: { reducedMotion: boolean }) {
-  const pointsRef = useRef<THREE.Points>(null);
+interface ArtSpriteProps {
+  art: ArtQuad;
+  texture: THREE.Texture;
+  material: THREE.ShaderMaterial;
+  meshRef?: React.RefObject<THREE.Mesh>;
+}
 
-  const geometry = useMemo(() => {
-    const count = 90;
-    const positions = new Float32Array(count * 3);
-    for (let i = 0; i < count; i += 1) {
-      const a = (i * 2.39996) % (Math.PI * 2);
-      const r = 2.5 + ((i * 7.3) % 15);
-      positions[i * 3] = Math.cos(a) * r;
-      positions[i * 3 + 1] = 0.5 + ((i * 1.91) % 5.2);
-      positions[i * 3 + 2] = Math.sin(a) * r;
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    return geo;
-  }, []);
+/** One cutout, upright and square to the camera. Its parent must already face the camera. */
+function ArtSprite({ art, texture, material, meshRef }: ArtSpriteProps) {
+  const ownRef = useRef<THREE.Mesh>(null);
+  const ref = meshRef ?? ownRef;
+  const geometry = useDisposable(() => {
+    const plane = new THREE.PlaneGeometry(art.width, art.height);
+    plane.translate(art.offsetX, art.offsetY, 0);
+    return plane;
+  }, [art]);
 
-  useEffect(() => {
-    return () => {
-      geometry.dispose();
-    };
-  }, [geometry]);
+  const raycast = useMemo(
+    () =>
+      function raycastPainted(this: THREE.Mesh, ray: THREE.Raycaster, hits: THREE.Intersection[]) {
+        const found: THREE.Intersection[] = [];
+        THREE.Mesh.prototype.raycast.call(this, ray, found);
+        hits.push(...found.filter((hit) => !hit.uv || isPainted(texture, hit.uv)));
+      },
+    [texture],
+  );
 
-  useFrame((_, delta) => {
-    if (reducedMotion || !pointsRef.current) return;
-    pointsRef.current.rotation.y += delta * 0.025;
+  useFrame(() => {
+    if (ref.current) ref.current.rotation.x = view.pitch;
   });
 
   return (
-    <points ref={pointsRef} geometry={geometry}>
-      <pointsMaterial
-        color="#fde6c4"
-        size={0.09}
-        transparent
-        opacity={0.42}
-        depthWrite={false}
-        sizeAttenuation
-      />
-    </points>
+    <mesh
+      ref={ref}
+      geometry={geometry}
+      material={material}
+      raycast={raycast}
+      renderOrder={ORDER.upright}
+    />
   );
 }
 
+function useSpriteMaterial(texture: THREE.Texture | null, lift: number): THREE.ShaderMaterial {
+  return useDisposable(() => createSpriteMaterial(texture, lift), [texture, lift]);
+}
+
 /**
- * Helper: yaw-only (cylindrical) billboard rotation so standees face the camera
- * horizontally while staying firmly upright on the Y=0 ground plane.
+ * Fades a picture in over its placeholder, instead of popping. A picture that was ready before the
+ * first frame, as when the page was opened in the background, is simply there.
  */
-function faceCameraYawOnly(
-  obj: THREE.Object3D,
-  worldPos: THREE.Vector3,
-  camera: THREE.Camera,
-): void {
-  const dx = camera.position.x - worldPos.x;
-  const dz = camera.position.z - worldPos.z;
-  obj.rotation.set(0, Math.atan2(dx, dz), 0);
-}
-
-interface HybridHubBillboardProps {
-  phase: WorkflowPhase;
-  texture: THREE.Texture | null;
-  shadowTexture: THREE.CanvasTexture;
-  reducedMotion: boolean;
-  isLoading: boolean;
-  onSelect: () => void;
-}
-
-export function HybridHubBillboard({
-  phase,
-  texture,
-  shadowTexture,
-  reducedMotion,
-  isLoading,
-  onSelect,
-}: HybridHubBillboardProps) {
-  const billboardRef = useRef<THREE.Group>(null);
-  const pulseRingRef = useRef<THREE.Mesh>(null);
-  const worldVec = useMemo(() => new THREE.Vector3(0, 0, 0), []);
-
-  const aspect = getCutoutAspectRatio(CHIEF_OF_STAFF_RENDER.cutoutUrl);
-  const planeHeight = 3.25;
-  const planeWidth = planeHeight * aspect;
-
-  const rimGeo = useMemo(() => {
-    const geo = new THREE.RingGeometry(HEX_RADIUS * 0.88, HEX_RADIUS * 0.99, 6);
-    geo.rotateX(-Math.PI / 2);
-    geo.rotateY(Math.PI / 6);
-    return geo;
-  }, []);
-
-  const padGeo = useMemo(() => {
-    return new THREE.CylinderGeometry(HEX_RADIUS * 0.92, HEX_RADIUS * 0.96, 0.04, 6);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      rimGeo.dispose();
-      padGeo.dispose();
-    };
-  }, [rimGeo, padGeo]);
-
-  useFrame((state) => {
-    if (billboardRef.current) {
-      faceCameraYawOnly(billboardRef.current, worldVec, state.camera);
-    }
-    if (!reducedMotion && pulseRingRef.current) {
-      const mat = pulseRingRef.current.material as THREE.MeshStandardMaterial;
-      const base = isLoading ? 1.85 : 1.2;
-      const speed = isLoading ? 3.5 : 1.8;
-      mat.emissiveIntensity = base + Math.sin(state.clock.elapsedTime * speed) * 0.35;
-    }
+function useFadeIn(material: THREE.ShaderMaterial, isLoaded: boolean, reducedMotion: boolean): void {
+  const placeholderSeen = useRef(false);
+  useLayoutEffect(() => {
+    material.uniforms.uOpacity!.value = placeholderSeen.current && !reducedMotion ? 0 : 1;
+  }, [material, reducedMotion]);
+  useFrame((_, delta) => {
+    if (!isLoaded) placeholderSeen.current = true;
+    const opacity = material.uniforms.uOpacity!;
+    if (opacity.value < 1) opacity.value = Math.min(1, opacity.value + Math.min(delta, 0.05) / 0.3);
   });
+}
 
+function usePointer(onActivate: () => void) {
+  const canvas = useThree((state) => state.gl.domElement);
+  useEffect(() => () => void (canvas.style.cursor = ''), [canvas]);
+  return {
+    onClick: (event: ThreeEvent<MouseEvent>) => {
+      if (event.delta > CLICK_SLOP_PX) return;
+      event.stopPropagation();
+      onActivate();
+    },
+    onPointerOver: () => void (canvas.style.cursor = 'pointer'),
+    onPointerOut: () => void (canvas.style.cursor = ''),
+  };
+}
+
+interface GroundDecalProps {
+  baseWidth: number;
+  color: string;
+  glow: number;
+  ring: RingStyle;
+  isSelected?: boolean;
+}
+
+function GroundDecal({ baseWidth, color, glow, ring, isSelected = false }: GroundDecalProps) {
+  const material = useDisposable(createSectorDecalMaterial, []);
+  useEffect(() => {
+    const { uColor, uGlow, uSelected, uShadowSide } = material.uniforms;
+    (uColor!.value as THREE.Color).copy(displayColor(color));
+    uGlow!.value = glow;
+    uSelected!.value = isSelected ? 1 : 0;
+    (uShadowSide!.value as THREE.Vector2).set(0.92, -0.3);
+    setRingStyle(material, ring);
+  }, [material, color, glow, ring, isSelected]);
+  const size = baseWidth * DECAL_EXTENT;
+  const ref = useRef<THREE.Mesh>(null);
+  useFrame(({ camera }) => {
+    const mesh = ref.current;
+    if (!mesh) return;
+    // The painted base always has the proportions of one viewing angle. Stretch the ring to match,
+    // so it hugs the base however steeply this spot is really being looked at.
+    mesh.getWorldPosition(scratch);
+    const slope = camera.position.y / camera.position.distanceTo(scratch);
+    mesh.scale.y = THREE.MathUtils.clamp(PAINTED_SLOPE / slope, 0.6, 1.7);
+  });
   return (
-    <group
-      position={[0, 0, 0]}
-      onClick={(e) => {
-        e.stopPropagation();
-        onSelect();
-      }}
+    <mesh
+      ref={ref}
+      material={material}
+      rotation-x={-Math.PI / 2}
+      position-y={0.02}
+      raycast={ignorePointer}
+      renderOrder={ORDER.decal}
     >
-      {/* Low, flush 3D docking pad so the cutout hex base never looks double-stacked */}
-      <mesh geometry={padGeo} position={[0, 0.02, 0]} receiveShadow>
-        <meshStandardMaterial color="#2b3545" roughness={0.85} metalness={0.08} />
+      <planeGeometry args={[size, size]} />
+    </mesh>
+  );
+}
+
+function PictureGhost({ color, width }: { color: string; width: number }) {
+  const ref = useRef<THREE.Mesh>(null);
+  const material = useDisposable(() => createGhostMaterial(color), [color]);
+  useFrame(() => {
+    if (ref.current) ref.current.rotation.x = view.pitch;
+  });
+  return (
+    <mesh ref={ref} material={material} position-y={width * 0.26} renderOrder={ORDER.upright}>
+      <planeGeometry args={[width, width * 0.62]} />
+    </mesh>
+  );
+}
+
+/** A built module for agents that have no artwork, in the same clay-and-ceramic style. */
+function CustomPod({ accentHex }: { accentHex: string }) {
+  const base = useDisposable(() => createClayMaterial({ color: '#4A4440' }), []);
+  const ceramic = useDisposable(() => createClayMaterial({ color: '#E4DDD2', gloss: 0.22 }), []);
+  const glass = useDisposable(() => createClayMaterial({ color: '#1B222E', gloss: 0.7 }), []);
+  const light = useDisposable(() => createClayMaterial({ color: accentHex, glow: 1 }), [accentHex]);
+  const flat = Math.PI / 8;
+  return (
+    <group>
+      <mesh material={base} position-y={0.13} rotation-y={flat}>
+        <cylinderGeometry args={[1.62, 1.78, 0.26, 8]} />
       </mesh>
-
-      {/* Soft contact shadow disc */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.042, 0]}>
-        <circleGeometry args={[HEX_RADIUS * 0.95, 28]} />
-        <meshBasicMaterial map={shadowTexture} transparent depthWrite={false} />
+      <mesh material={light} position-y={0.268} rotation={[-Math.PI / 2, 0, flat]}>
+        <ringGeometry args={[1.38, 1.44, 8, 1]} />
       </mesh>
-
-      {/* Glowing purple 3D hex rim */}
-      <mesh ref={pulseRingRef} geometry={rimGeo} position={[0, 0.046, 0]}>
-        <meshStandardMaterial
-          color="#C084FC"
-          emissive="#A855F7"
-          emissiveIntensity={1.25}
-          roughness={0.22}
-        />
+      <mesh material={ceramic} position-y={0.62}>
+        <cylinderGeometry args={[0.92, 1.0, 0.74, 40]} />
       </mesh>
-
-      {/* Upright Y-axis cylindrical billboard of the actual Nano Banana lander cutout */}
-      <group ref={billboardRef} position={[0, 0.04, 0]}>
-        {texture ? (
-          <mesh position={[0, planeHeight / 2 - 0.14, 0]} renderOrder={10}>
-            <planeGeometry args={[planeWidth, planeHeight]} />
-            <meshBasicMaterial
-              map={texture}
-              toneMapped={false}
-              transparent
-              alphaTest={0.08}
-              side={THREE.DoubleSide}
-            />
-          </mesh>
-        ) : (
-          <mesh position={[0, 1.0, 0]}>
-            <sphereGeometry args={[0.9, 18, 16]} />
-            <meshBasicMaterial color="#A855F7" transparent opacity={0.45} />
-          </mesh>
-        )}
-
-        {/* Label positioned cleanly above the dome cutout so it never clips */}
-        <Html
-          position={[0, planeHeight + 0.25, 0]}
-          center
-          distanceFactor={17}
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          <div className="whitespace-nowrap rounded-full border border-purple-400/60 bg-[#121822]/92 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-purple-100 shadow-lg backdrop-blur-sm">
-            <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-purple-400 align-middle" />
-            CHIEF OF STAFF · {phase.toUpperCase()}
-          </div>
-        </Html>
-      </group>
+      <mesh material={glass} position-y={0.74}>
+        <cylinderGeometry args={[0.945, 0.965, 0.24, 40]} />
+      </mesh>
+      <mesh material={ceramic} position-y={0.98}>
+        <sphereGeometry args={[0.92, 40, 16, 0, Math.PI * 2, 0, Math.PI / 2]} />
+      </mesh>
+      <mesh material={light} position-y={1.84}>
+        <sphereGeometry args={[0.17, 20, 14]} />
+      </mesh>
+      <mesh material={ceramic} position={[-1.12, 0.46, 0.5]}>
+        <cylinderGeometry args={[0.17, 0.17, 0.42, 20]} />
+      </mesh>
+      <mesh material={glass} position={[0.22, 0.45, 0.95]} rotation-y={0.2}>
+        <boxGeometry args={[0.34, 0.4, 0.12]} />
+      </mesh>
+      <mesh material={ceramic} position={[1.12, 0.38, 0.42]} rotation-y={0.4}>
+        <boxGeometry args={[0.32, 0.26, 0.32]} />
+      </mesh>
     </group>
   );
 }
 
-interface HybridSectorBillboardProps {
-  agent: AgentSpec;
-  task: TaskNode | null;
-  texture: THREE.Texture | null;
-  shadowTexture: THREE.CanvasTexture;
+/** Scan ring, split so half passes behind the building and half in front. */
+function ScanRing({ reducedMotion }: { reducedMotion: boolean }) {
+  const material = useDisposable(createScanMaterial, []);
+  const halves = useDisposable(() => {
+    const behindBy = 0.7;
+    const make = (thetaStart: number, shift: number) => {
+      const half = new THREE.CylinderGeometry(1.56, 1.56, 0.3, 48, 1, true, thetaStart, Math.PI);
+      half.translate(0, 0, shift);
+      return half;
+    };
+    const back = make(Math.PI / 2, behindBy);
+    const front = make(-Math.PI / 2, -behindBy);
+    return { back, front, behindBy, dispose: () => (back.dispose(), front.dispose()) };
+  }, []);
+  useFrame(() => {
+    const { uHeight, uOpacity } = material.uniforms;
+    const sweep = reducedMotion ? 0.2 : Math.sin(sceneTime.value * 1.3);
+    uHeight!.value = 1.15 + sweep * 0.85;
+    uOpacity!.value = 0.95;
+  });
+  return (
+    <>
+      <mesh geometry={halves.back} material={material} position-z={-halves.behindBy} raycast={ignorePointer} renderOrder={ORDER.upright} />
+      <mesh geometry={halves.front} material={material} position-z={halves.behindBy} raycast={ignorePointer} renderOrder={ORDER.upright} />
+    </>
+  );
+}
+
+function Beam({ color }: { color: string }) {
+  const ref = useRef<THREE.Mesh>(null);
+  const material = useDisposable(() => createBeamMaterial(color), [color]);
+  const geometry = useDisposable(() => {
+    const plane = new THREE.PlaneGeometry(2.7, 4.3);
+    plane.translate(0, 1.9, 0);
+    return plane;
+  }, []);
+  useFrame(() => {
+    if (ref.current) ref.current.rotation.x = view.pitch;
+  });
+  // Set back a little so it always rises from behind the building.
+  return (
+    <mesh
+      ref={ref}
+      geometry={geometry}
+      material={material}
+      position-z={-0.6}
+      raycast={ignorePointer}
+      renderOrder={ORDER.upright}
+    />
+  );
+}
+
+const GLOW: Readonly<Record<TaskStatus, number>> = {
+  blocked: 0.74,
+  working: 0.6,
+  verifying: 0.5,
+  briefing: 0.34,
+  returning: 0.34,
+  partial: 0.34,
+  done: 0.36,
+  queued: 0.08,
+};
+
+interface HubProps {
+  textures: CutoutTextures;
+  isLoading: boolean;
+  reducedMotion: boolean;
+  onSelect: () => void;
+}
+
+const HUB_COLOR = '#A855F7';
+
+export function HybridHubBillboard({ textures, isLoading, reducedMotion, onSelect }: HubProps) {
+  const facing = useFacing();
+  const texture = textures.get(HUB_ART.url);
+  const material = useSpriteMaterial(texture, HUB_ART.halfBase * 1.15);
+  useFadeIn(material, texture !== null, reducedMotion);
+  const pointer = usePointer(onSelect);
+  return (
+    <group ref={facing} {...pointer}>
+      <GroundDecal
+        baseWidth={HUB_BASE_WIDTH}
+        color={HUB_COLOR}
+        glow={0.5}
+        ring={isLoading ? 'briefing' : 'none'}
+      />
+      {texture ? (
+        <ArtSprite art={HUB_ART} texture={texture} material={material} />
+      ) : textures.hasFailed(HUB_ART.url) ? (
+        <CustomPod accentHex={HUB_COLOR} />
+      ) : (
+        <PictureGhost color={HUB_COLOR} width={HUB_BASE_WIDTH} />
+      )}
+    </group>
+  );
+}
+
+interface SectorProps {
+  sector: ColonySector;
+  textures: CutoutTextures;
   isSelected: boolean;
   reducedMotion: boolean;
   onSelect: (agentName: string, taskId: string | null) => void;
 }
 
 export function HybridSectorBillboard({
-  agent,
-  task,
-  texture,
-  shadowTexture,
+  sector,
+  textures,
   isSelected,
   reducedMotion,
   onSelect,
-}: HybridSectorBillboardProps) {
-  const billboardRef = useRef<THREE.Group>(null);
-  const rimMatRef = useRef<THREE.MeshStandardMaterial>(null);
-  const beaconRef = useRef<THREE.Mesh>(null);
-  const scanRingRef = useRef<THREE.Mesh>(null);
-  const worldVec = useMemo(() => new THREE.Vector3(), []);
-
-  const worldPos = useMemo(() => getSectorWorldPosition(agent.sectorIndex), [agent.sectorIndex]);
-  const accentHex = getAgentAccentHex(agent);
-  const renderAsset = getAgentRender(agent.name);
-  const hasCutout = hasCustomAgentCutout(agent.name);
-  const aspect = getCutoutAspectRatio(renderAsset.cutoutUrl);
-  const planeHeight = 2.65;
-  const planeWidth = planeHeight * aspect;
-
+}: SectorProps) {
+  const { agent, place, task } = sector;
+  const facing = useFacing();
   const status = task?.status ?? null;
-  const statusStyle = status ? STATUS_STYLES[status] : null;
-  const isBlocked = status === 'blocked';
-  const isVerifying = status === 'verifying';
-  const isDone = status === 'done';
-  const isPartial = status === 'partial';
-  const isWorking = status === 'working';
-
-  const rimColor = useMemo(() => {
-    if (!status) return accentHex;
-    if (isBlocked || isVerifying || isDone || isPartial || status === 'queued') {
-      return statusStyle!.rimHex;
-    }
-    return accentHex;
-  }, [status, statusStyle, accentHex, isBlocked, isVerifying, isDone, isPartial]);
-
-  const baseEmissive = statusStyle ? statusStyle.emissiveIntensity : 0.35;
-
-  const padGeo = useMemo(
-    () => new THREE.CylinderGeometry(HEX_RADIUS * 0.9, HEX_RADIUS * 0.94, 0.036, 6),
-    [],
-  );
-  const rimGeo = useMemo(() => {
-    const geo = new THREE.RingGeometry(HEX_RADIUS * 0.87, HEX_RADIUS * 0.98, 6);
-    geo.rotateX(-Math.PI / 2);
-    geo.rotateY(Math.PI / 6);
-    return geo;
-  }, []);
+  const accentHex = getAgentAccentHex(agent);
+  const color = getStatusColor(status, accentHex);
+  const art = getSectorArt(agent.name);
+  const texture = art ? textures.get(art.url) : null;
+  const material = useSpriteMaterial(texture, (SECTOR_BASE_WIDTH / 2) * 1.15);
+  useFadeIn(material, texture !== null, reducedMotion);
+  const pointer = usePointer(() => onSelect(agent.name, task?.id ?? null));
 
   useEffect(() => {
-    return () => {
-      padGeo.dispose();
-      rimGeo.dispose();
-    };
-  }, [padGeo, rimGeo]);
-
-  useFrame((state, delta) => {
-    const t = state.clock.elapsedTime;
-    worldVec.set(worldPos[0], 0, worldPos[2]);
-
-    if (billboardRef.current) {
-      faceCameraYawOnly(billboardRef.current, worldVec, state.camera);
-    }
-
-    if (rimMatRef.current) {
-      if (reducedMotion) {
-        rimMatRef.current.emissiveIntensity = isSelected ? baseEmissive + 0.6 : baseEmissive;
-      } else if (isBlocked) {
-        const blink = 0.5 + 0.5 * Math.sin(t * Math.PI * 4);
-        rimMatRef.current.emissiveIntensity = 0.9 + blink * 1.3;
-      } else if (isWorking) {
-        rimMatRef.current.emissiveIntensity = baseEmissive + Math.sin(t * 2.8) * 0.35;
-      } else {
-        rimMatRef.current.emissiveIntensity = isSelected ? baseEmissive + 0.55 : baseEmissive;
-      }
-    }
-
-    if (beaconRef.current && isBlocked) {
-      const mat = beaconRef.current.material as THREE.MeshBasicMaterial;
-      if (reducedMotion) {
-        mat.opacity = 0.34;
-      } else {
-        const pulse = 0.5 + 0.5 * Math.sin(t * Math.PI * 4);
-        mat.opacity = 0.22 + pulse * 0.24;
-        beaconRef.current.scale.set(1, 0.92 + pulse * 0.14, 1);
-      }
-    }
-
-    if (scanRingRef.current && isVerifying && !reducedMotion) {
-      scanRingRef.current.rotation.z += delta * 1.6;
-    }
-  });
+    material.uniforms.uBrightness!.value = isSelected ? 1.06 : 1;
+  }, [material, isSelected]);
 
   return (
-    <group
-      position={worldPos}
-      onClick={(e) => {
-        e.stopPropagation();
-        onSelect(agent.name, task?.id ?? null);
-      }}
-    >
-      {/* Low, flush 3D docking pad (prevents double-stacked look under cutout hex base) */}
-      <mesh geometry={padGeo} position={[0, 0.018, 0]} receiveShadow>
-        <meshStandardMaterial color="#2c3647" roughness={0.86} metalness={0.08} />
-      </mesh>
-
-      {/* Soft contact shadow disc */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.039, 0]}>
-        <circleGeometry args={[HEX_RADIUS * 0.92, 24]} />
-        <meshBasicMaterial map={shadowTexture} transparent depthWrite={false} />
-      </mesh>
-
-      {/* Glowing status neon hex rim */}
-      <mesh geometry={rimGeo} position={[0, 0.044, 0]}>
-        <meshStandardMaterial
-          ref={rimMatRef}
-          color={rimColor}
-          emissive={rimColor}
-          emissiveIntensity={baseEmissive}
-          roughness={0.22}
+    <group position={[place.x, 0, place.z]} {...pointer}>
+      <group ref={facing}>
+        <GroundDecal
+          baseWidth={SECTOR_BASE_WIDTH}
+          color={color}
+          glow={status ? GLOW[status] : 0.16}
+          ring={status ?? 'none'}
+          isSelected={isSelected}
         />
-      </mesh>
-
-      {/* Crisp selection additive ground ring (keeps PNG cutout vibrant & untinted) */}
-      {isSelected && (
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.052, 0]}>
-          <ringGeometry args={[HEX_RADIUS * 0.99, HEX_RADIUS * 1.1, 6]} />
-          <meshBasicMaterial color="#FFFFFF" transparent opacity={0.82} depthWrite={false} />
-        </mesh>
-      )}
-
-      {/* Rotating 3D cyan scan ring flush on ground when verifying */}
-      {isVerifying && (
-        <mesh ref={scanRingRef} position={[0, 0.09, 0]} rotation={[Math.PI / 2, 0, 0]}>
-          <torusGeometry args={[HEX_RADIUS * 0.94, 0.045, 8, 36]} />
-          <meshBasicMaterial color="#38BDF8" transparent opacity={0.92} />
-        </mesh>
-      )}
-
-      {/* Solid 3D emerald check ring when done */}
-      {isDone && (
-        <mesh position={[0, 0.065, 0]} rotation={[Math.PI / 2, 0, 0]}>
-          <torusGeometry args={[HEX_RADIUS * 0.88, 0.04, 8, 32]} />
-          <meshBasicMaterial color="#22C55E" transparent opacity={0.9} />
-        </mesh>
-      )}
-
-      {/* Dashed 3D amber ring when partial */}
-      {isPartial && (
-        <group position={[0, 0.065, 0]}>
-          {[0, 1, 2, 3, 4, 5].map((i) => (
-            <mesh key={i} rotation={[Math.PI / 2, 0, (i * Math.PI) / 3]}>
-              <torusGeometry args={[HEX_RADIUS * 0.9, 0.038, 6, 8, Math.PI / 5]} />
-              <meshBasicMaterial color="#EAB308" />
-            </mesh>
-          ))}
-        </group>
-      )}
-
-      {/* Pulsing translucent 3D amber QUESTIONS beacon pillar when blocked */}
-      {isBlocked && (
-        <mesh ref={beaconRef} position={[0, 1.9, 0]} renderOrder={4}>
-          <cylinderGeometry args={[0.28, 0.92, 3.6, 18, 1, true]} />
-          <meshBasicMaterial
-            color="#F59E0B"
-            transparent
-            opacity={0.34}
-            side={THREE.DoubleSide}
-            depthWrite={false}
-          />
-        </mesh>
-      )}
-
-      {/* Upright Y-axis cylindrical billboard cutout (or glass-hex custom agent fallback) */}
-      <group ref={billboardRef} position={[0, isSelected ? 0.16 : 0.04, 0]}>
-        {hasCutout && texture ? (
-          <mesh position={[0, planeHeight / 2 - 0.16, 0]} renderOrder={8}>
-            <planeGeometry args={[planeWidth, planeHeight]} />
-            <meshBasicMaterial
-              map={texture}
-              toneMapped={false}
-              transparent
-              alphaTest={0.08}
-              side={THREE.DoubleSide}
-            />
-          </mesh>
-        ) : (
-          <group position={[0, 0.85, 0]}>
-            <mesh>
-              <cylinderGeometry args={[0.8, 0.88, 1.0, 6]} />
-              <meshStandardMaterial
-                color="#1E293B"
-                roughness={0.4}
-                metalness={0.25}
-                transparent
-                opacity={0.92}
-              />
-            </mesh>
-            <mesh position={[0, 0.56, 0]}>
-              <cylinderGeometry args={[0.56, 0.68, 0.16, 6]} />
-              <meshBasicMaterial color={accentHex} />
-            </mesh>
-          </group>
+        {status === 'blocked' && <Beam color={color} />}
+        {status === 'verifying' && <ScanRing reducedMotion={reducedMotion} />}
+        {art && texture && <ArtSprite art={art} texture={texture} material={material} />}
+        {art && !texture && !textures.hasFailed(art.url) && (
+          <PictureGhost color={accentHex} width={SECTOR_BASE_WIDTH} />
         )}
-
-        {/* Blocked floating ? pill clearly above the building cutout */}
-        {isBlocked && (
-          <Html
-            position={[0, planeHeight + 0.55, 0]}
-            center
-            distanceFactor={16}
-            style={{ pointerEvents: 'none', userSelect: 'none' }}
-          >
-            <div className="animate-beacon whitespace-nowrap rounded-full border border-amber-200/90 bg-amber-500 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-slate-950 shadow-lg">
-              ? QUESTIONS
-            </div>
-          </Html>
-        )}
-
-        {/* Crisp sector label cleanly below the front lip so it never obscures the building */}
-        <Html
-          position={[0, 0.08, 1.25]}
-          center
-          distanceFactor={17}
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          <div
-            className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-medium shadow-md backdrop-blur-sm ${
-              isSelected
-                ? 'border-white/70 bg-[#121822]/96 text-white'
-                : 'border-white/15 bg-[#0d1117]/88 text-slate-100'
-            }`}
-          >
-            <span
-              className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle"
-              style={{ backgroundColor: statusStyle?.dotHex ?? accentHex }}
-            />
-            {shortAgentLabel(agent.name)}
-            {task && task.round > 0 && (
-              <span className="ml-1 rounded bg-orange-500/25 px-1 font-mono text-[9px] font-semibold text-orange-200">
-                r{task.round}
-              </span>
-            )}
-          </div>
-        </Html>
       </group>
+      {(!art || textures.hasFailed(art.url)) && <CustomPod accentHex={accentHex} />}
     </group>
   );
 }
 
-interface HybridBotBillboardProps {
-  agent: AgentSpec;
-  task: TaskNode | null;
-  texture: THREE.Texture | null;
-  shadowTexture: THREE.CanvasTexture;
-  isSelected: boolean;
+const PATH_HALF_WIDTH = 0.24;
+const PATH_STEPS = 32;
+
+/** Flat ribbon along the path; uv carries real distances so dashes keep their size. */
+function createPathGeometry(place: GroundPoint): { geometry: THREE.BufferGeometry; length: number } {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const index: number[] = [];
+  let length = 0;
+  let previous = samplePath(place, 0);
+  for (let i = 0; i <= PATH_STEPS; i += 1) {
+    const at = samplePath(place, i / PATH_STEPS);
+    const ahead = samplePath(place, Math.min(1, (i + 1) / PATH_STEPS));
+    const back = samplePath(place, Math.max(0, (i - 1) / PATH_STEPS));
+    const dx = ahead.x - back.x;
+    const dz = ahead.z - back.z;
+    const scale = PATH_HALF_WIDTH / (Math.hypot(dx, dz) || 1);
+    length += Math.hypot(at.x - previous.x, at.z - previous.z);
+    previous = at;
+    positions.push(at.x - dz * scale, 0.035, at.z + dx * scale, at.x + dz * scale, 0.035, at.z - dx * scale);
+    uvs.push(length, -PATH_HALF_WIDTH, length, PATH_HALF_WIDTH);
+    if (i > 0) index.push(i * 2 - 2, i * 2 - 1, i * 2, i * 2, i * 2 - 1, i * 2 + 1);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setIndex(index);
+  return { geometry, length };
+}
+
+/** How a status reads on the path: brightness, thickness, and which way the dashes run. */
+const PATH_LOOK: Readonly<Record<TaskStatus | 'idle', readonly [opacity: number, weight: number, flow: number]>> = {
+  idle: [0.2, 0.8, 0],
+  queued: [0.42, 0.8, 0],
+  briefing: [0.95, 1.15, 0.9],
+  working: [0.85, 1, 0.45],
+  verifying: [0.85, 1, 0.25],
+  returning: [0.95, 1.15, -0.9],
+  blocked: [1, 1.35, 0],
+  partial: [0.6, 0.9, 0],
+  done: [0.5, 0.8, 0],
+};
+
+export function SectorPath({ sector }: { sector: ColonySector }) {
+  const { agent, place, task } = sector;
+  const path = useDisposable(() => {
+    const built = createPathGeometry(place);
+    return { ...built, dispose: () => built.geometry.dispose() };
+  }, [place]);
+  const material = useDisposable(createPathMaterial, []);
+  const status = task?.status ?? null;
+  const color = getStatusColor(status, getAgentAccentHex(agent));
+
+  useEffect(() => {
+    const [opacity, weight, flow] = PATH_LOOK[status ?? 'idle'];
+    const { uColor, uOpacity, uWeight, uFlow, uLength } = material.uniforms;
+    (uColor!.value as THREE.Color).copy(displayColor(color));
+    uOpacity!.value = opacity;
+    uWeight!.value = weight;
+    uFlow!.value = flow;
+    uLength!.value = path.length;
+  }, [material, color, status, path]);
+
+  return (
+    <mesh geometry={path.geometry} material={material} raycast={ignorePointer} renderOrder={ORDER.path} />
+  );
+}
+
+interface BotProps {
+  sector: ColonySector;
+  status: TaskStatus;
+  /** Offsets the walk cycle so bots don't move in lockstep. */
+  phase: number;
+  textures: CutoutTextures;
   reducedMotion: boolean;
   onSelect: (agentName: string, taskId: string | null) => void;
 }
 
 export function HybridBotBillboard({
-  agent,
-  task,
-  texture,
-  shadowTexture,
-  isSelected,
+  sector,
+  status,
+  phase,
+  textures,
   reducedMotion,
   onSelect,
-}: HybridBotBillboardProps) {
+}: BotProps) {
+  const { agent, place, task } = sector;
   const rootRef = useRef<THREE.Group>(null);
-  const spriteMeshRef = useRef<THREE.Mesh>(null);
   const shadowRef = useRef<THREE.Mesh>(null);
-  const chipRef = useRef<THREE.Mesh>(null);
+  const spriteRef = useRef<THREE.Mesh>(null);
+  const chipRef = useRef<THREE.Group>(null);
+  const pose = useMemo(createBotPose, []);
+  const texture = textures.get(BOT_ART.url);
+  const material = useSpriteMaterial(texture, 0.42);
+  const shadowMaterial = useDisposable(() => createBlobShadowMaterial(0.62), []);
+  const pointer = usePointer(() => onSelect(agent.name, task?.id ?? null));
+  const carries = status === 'briefing' || status === 'returning';
+  const chipMaterial = useDisposable(() => {
+    const chip = createClayMaterial({ color: status === 'returning' ? '#34D399' : '#7DD3FC', glow: 0.85 });
+    // Sorted with the sprites, so it's drawn over the bot that carries it.
+    chip.transparent = true;
+    return chip;
+  }, [status]);
+  const chipFrameMaterial = useDisposable(() => {
+    const frame = createClayMaterial({ color: '#2A313D', gloss: 0.4 });
+    frame.transparent = true;
+    return frame;
+  }, []);
 
-  const sectorPos = useMemo(() => getSectorWorldPosition(agent.sectorIndex), [agent.sectorIndex]);
-  const accentHex = getAgentAccentHex(agent);
-  const status = task?.status ?? 'queued';
-  const aspect = getCutoutAspectRatio(BOT_RENDER.cutoutUrl);
-  const botHeight = 1.05;
-  const botWidth = botHeight * aspect;
-
-  const landerParkPos = useMemo<[number, number, number]>(() => {
-    const angle = (agent.sectorIndex * Math.PI * 2) / 8;
-    return [Math.cos(angle) * 1.95, 0.05, Math.sin(angle) * 1.95];
-  }, [agent.sectorIndex]);
-
-  const sectorBayPos = useMemo<[number, number, number]>(() => {
-    return [sectorPos[0] + 0.92, 0.05, sectorPos[2] + 0.96];
-  }, [sectorPos]);
-
-  // Curved 3D Bezier arc tether between lander & sector
-  const tetherGeo = useMemo(() => {
-    const pts: THREE.Vector3[] = [];
-    for (let i = 0; i <= 28; i += 1) {
-      const [x, y, z] = sampleArcPoint(landerParkPos, [sectorPos[0], 0.08, sectorPos[2]], i / 28, 1.05);
-      pts.push(new THREE.Vector3(x, y, z));
-    }
-    return new THREE.BufferGeometry().setFromPoints(pts);
-  }, [landerParkPos, sectorPos]);
-
-  const tetherObject = useMemo(() => {
-    const isActive =
-      status === 'briefing' || status === 'working' || status === 'returning' || status === 'verifying';
-    const mat = new THREE.LineBasicMaterial({
-      color: status === 'blocked' ? '#F59E0B' : status === 'verifying' ? '#38BDF8' : accentHex,
-      transparent: true,
-      opacity: status === 'blocked' ? 0.92 : isActive ? 0.78 : 0.28,
-    });
-    return new THREE.Line(tetherGeo, mat);
-  }, [tetherGeo, accentHex, status]);
-
-  useEffect(() => {
-    return () => {
-      tetherGeo.dispose();
-      tetherObject.material.dispose();
-    };
-  }, [tetherGeo, tetherObject]);
-
-  const tmpPos = useMemo(() => new THREE.Vector3(), []);
-  const tmpCamRight = useMemo(() => new THREE.Vector3(), []);
-  const tmpDir = useMemo(() => new THREE.Vector3(), []);
-
-  useFrame((state) => {
+  useFrame(() => {
     const root = rootRef.current;
     if (!root) return;
-    const t = state.clock.elapsedTime + agent.sectorIndex * 0.73;
-
-    let x = landerParkPos[0];
-    let y = 0.05;
-    let z = landerParkPos[2];
-    let vx = sectorPos[0] - x;
-    let vz = sectorPos[2] - z;
-    let tiltZ = 0;
-
-    if (!task || status === 'queued') {
-      x = landerParkPos[0];
-      z = landerParkPos[2];
-      vx = sectorPos[0] - x;
-      vz = sectorPos[2] - z;
-    } else if (status === 'briefing') {
-      const p = reducedMotion ? 0.5 : (t * 0.28) % 1;
-      const cur = sampleArcPoint(landerParkPos, sectorBayPos, p, 0.22);
-      const nxt = sampleArcPoint(landerParkPos, sectorBayPos, Math.min(1, p + 0.04), 0.22);
-      x = cur[0];
-      y = 0.05 + (reducedMotion ? 0 : Math.abs(Math.sin(t * 9)) * 0.12);
-      z = cur[2];
-      vx = nxt[0] - x;
-      vz = nxt[2] - z;
-    } else if (status === 'working') {
-      const a = reducedMotion ? 0.75 : t * 0.72;
-      const r = 1.48;
-      x = sectorPos[0] + Math.cos(a) * r;
-      z = sectorPos[2] + Math.sin(a) * r;
-      y = 0.05 + (reducedMotion ? 0 : Math.abs(Math.sin(t * 4.5)) * 0.09);
-      vx = -Math.sin(a);
-      vz = Math.cos(a);
-    } else if (status === 'blocked') {
-      x = sectorPos[0] + 0.85;
-      z = sectorPos[2] + 0.92;
-      vx = -x;
-      vz = -z;
-      tiltZ = reducedMotion ? 0 : Math.sin(t * 3.8) * 0.09;
-    } else if (status === 'verifying') {
-      const a = reducedMotion ? 0.2 : t * 0.45;
-      const r = 1.62;
-      x = sectorPos[0] + Math.cos(a) * r;
-      z = sectorPos[2] + Math.sin(a) * r;
-      vx = -Math.sin(a);
-      vz = Math.cos(a);
-    } else if (status === 'returning') {
-      const p = reducedMotion ? 0.5 : (t * 0.28) % 1;
-      const cur = sampleArcPoint(sectorBayPos, landerParkPos, p, 0.22);
-      const nxt = sampleArcPoint(sectorBayPos, landerParkPos, Math.min(1, p + 0.04), 0.22);
-      x = cur[0];
-      y = 0.05 + (reducedMotion ? 0 : Math.abs(Math.sin(t * 9)) * 0.12);
-      z = cur[2];
-      vx = nxt[0] - x;
-      vz = nxt[2] - z;
-    } else if (status === 'done') {
-      x = sectorBayPos[0];
-      z = sectorBayPos[2];
-      vx = -x;
-      vz = -z;
-    } else if (status === 'partial') {
-      x = sectorPos[0] + 1.15;
-      z = sectorPos[2] + 0.35;
-      vx = -x;
-      vz = -z;
+    updateBotPose(pose, status, place, sceneTime.value + phase, reducedMotion);
+    const groundY = pose.y > 0.2 ? 0.26 : 0;
+    root.position.set(pose.x, groundY, pose.z);
+    root.rotation.y = view.yaw;
+    material.uniforms.uOpacity!.value = pose.opacity;
+    shadowMaterial.uniforms.uOpacity!.value = 0.62 * pose.opacity;
+    // The bot is painted walking right; mirror it when it heads left on screen.
+    const rightward = pose.headingX * Math.cos(view.yaw) - pose.headingZ * Math.sin(view.yaw);
+    const facing = rightward < 0 ? -1 : 1;
+    const sprite = spriteRef.current;
+    if (sprite) {
+      sprite.scale.x = facing;
+      sprite.rotation.z = pose.tilt;
+      sprite.position.y = pose.y - groundY;
     }
-
-    root.position.set(x, y, z);
-    tmpPos.set(x, y, z);
-    faceCameraYawOnly(root, tmpPos, state.camera);
-
-    // Keep shadow disc glued flat on the ground directly underneath the bot
-    if (shadowRef.current) {
-      shadowRef.current.position.set(x, 0.032, z);
-    }
-
-    // Flip horizontally based on screen-space travel direction relative to camera right
-    if (spriteMeshRef.current) {
-      tmpCamRight.set(1, 0, 0).applyQuaternion(state.camera.quaternion);
-      tmpDir.set(vx, 0, vz);
-      const facingLeft = tmpDir.dot(tmpCamRight) < 0;
-      spriteMeshRef.current.scale.x = facingLeft ? -1 : 1;
-      spriteMeshRef.current.rotation.z = tiltZ;
-    }
-
-    if (chipRef.current && !reducedMotion) {
-      chipRef.current.position.y = 0.44 + Math.sin(t * 4) * 0.05;
+    const chip = chipRef.current;
+    if (chip) {
+      // Held out in front, in the direction of travel.
+      chip.position.set(facing * 0.34, pose.y - groundY + 0.5, 0.2);
+      chip.rotation.set(view.pitch * 0.5, facing * -0.35, pose.tilt);
+      chip.scale.setScalar(Math.max(0.001, pose.opacity));
     }
   });
 
-  const showTether = task !== null && status !== 'done';
-  const showChip = task !== null && (status === 'returning' || status === 'briefing');
-
   return (
-    <group>
-      {showTether && <primitive object={tetherObject} />}
-
-      {/* Grounded elliptical contact shadow disc */}
-      <mesh ref={shadowRef} rotation={[-Math.PI / 2, 0, 0]} position={[landerParkPos[0], 0.032, landerParkPos[2]]}>
-        <circleGeometry args={[0.38, 18]} />
-        <meshBasicMaterial map={shadowTexture} transparent depthWrite={false} />
-      </mesh>
-
-      {/* Upright agent-bot.png cutout billboard */}
-      <group
-        ref={rootRef}
-        position={landerParkPos}
-        scale={isSelected ? 1.16 : 1}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(agent.name, task?.id ?? null);
-        }}
+    // Hidden without its picture: a shadow or a tablet with nobody holding it looks broken.
+    <group ref={rootRef} {...pointer} visible={texture !== null}>
+      <mesh
+        ref={shadowRef}
+        material={shadowMaterial}
+        rotation-x={-Math.PI / 2}
+        position={[0.05, 0.03, -0.02]}
+        raycast={ignorePointer}
+        renderOrder={ORDER.upright}
       >
-        {texture ? (
-          <mesh ref={spriteMeshRef} position={[0, botHeight / 2, 0]} renderOrder={14}>
-            <planeGeometry args={[botWidth, botHeight]} />
-            <meshBasicMaterial
-              map={texture}
-              toneMapped={false}
-              transparent
-              alphaTest={0.08}
-              side={THREE.DoubleSide}
-            />
+        <planeGeometry args={[0.92, 0.62]} />
+      </mesh>
+      {texture && <ArtSprite art={BOT_ART} texture={texture} material={material} meshRef={spriteRef} />}
+      {carries && (
+        <group ref={chipRef}>
+          <mesh material={chipFrameMaterial} renderOrder={ORDER.upright}>
+            <boxGeometry args={[0.36, 0.27, 0.05]} />
           </mesh>
-        ) : (
-          <mesh ref={spriteMeshRef} position={[0, 0.42, 0]}>
-            <capsuleGeometry args={[0.16, 0.22, 6, 8]} />
-            <meshBasicMaterial color="#F8FAFC" />
+          <mesh material={chipMaterial} position-z={0.03} renderOrder={ORDER.upright}>
+            <planeGeometry args={[0.29, 0.2]} />
           </mesh>
-        )}
-
-        {/* Glowing translucent 3D report/brief data chip */}
-        {showChip && (
-          <mesh ref={chipRef} position={[0.3, 0.44, 0.08]} rotation={[0.15, 0.25, 0]}>
-            <boxGeometry args={[0.2, 0.14, 0.035]} />
-            <meshBasicMaterial
-              color={status === 'returning' ? '#34D399' : '#38BDF8'}
-              transparent
-              opacity={0.9}
-            />
-          </mesh>
-        )}
-      </group>
+        </group>
+      )}
     </group>
+  );
+}
+
+/** Dust hanging in the air. It drifts in the world, so orbiting gives it real depth. */
+export function DustMotes3D() {
+  const material = useDisposable(createDustMaterial, []);
+  const pixelRatio = useThree((state) => state.viewport.dpr);
+  const geometry = useDisposable(() => {
+    const count = 110;
+    const positions = new Float32Array(count * 3);
+    const seeds = new Float32Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const angle = i * 2.39996;
+      const radius = 2 + ((i * 7.3) % 17);
+      positions[i * 3] = Math.cos(angle) * radius;
+      positions[i * 3 + 1] = 0.6 + ((i * 1.91) % 5.4);
+      positions[i * 3 + 2] = Math.sin(angle) * radius;
+      seeds[i] = (i * 0.618034) % 1;
+    }
+    const built = new THREE.BufferGeometry();
+    built.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    built.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+    return built;
+  }, []);
+  useEffect(() => {
+    material.uniforms.uPixelRatio!.value = pixelRatio;
+  }, [material, pixelRatio]);
+  return (
+    <points geometry={geometry} material={material} raycast={ignorePointer} renderOrder={ORDER.upright + 1} />
   );
 }

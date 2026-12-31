@@ -1,227 +1,235 @@
-import { useEffect, useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
+import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import type { GroundPoint } from './placement';
+import {
+  createBlobShadowMaterial,
+  createClayMaterial,
+  createGroundMaterial,
+  useDisposable,
+} from './sceneShaders';
+import { createDustTexture } from './textures';
 
-function createSkyTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 32;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createLinearGradient(0, 0, 0, 512);
-    grad.addColorStop(0.0, '#162032');
-    grad.addColorStop(0.28, '#283347');
-    grad.addColorStop(0.47, '#6b4c3e');
-    grad.addColorStop(0.58, '#c98856');
-    grad.addColorStop(0.69, '#dca16d');
-    grad.addColorStop(1.0, '#9a5429');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 32, 512);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/**
- * Flush radial-gradient crater texture (replaces protruding orange torus donuts).
- */
-function createCraterDiskTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 256);
-    const g = ctx.createRadialGradient(128, 128, 12, 128, 128, 124);
-    g.addColorStop(0.0, 'rgba(66, 32, 14, 0.72)');
-    g.addColorStop(0.48, 'rgba(84, 42, 19, 0.54)');
-    g.addColorStop(0.68, 'rgba(130, 68, 32, 0.34)');
-    g.addColorStop(0.80, 'rgba(205, 134, 86, 0.28)'); // Soft low-relief dust lip
-    g.addColorStop(0.92, 'rgba(176, 105, 60, 0.08)');
-    g.addColorStop(1.0, 'rgba(176, 105, 60, 0.0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(128, 128, 124, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-function createTerrainHeight(x: number, z: number): number {
-  const dist = Math.hypot(x, z);
-  const basinMask = THREE.MathUtils.smoothstep(dist, 10.2, 18.0);
-  const dunes =
-    Math.sin(x * 0.14) * Math.cos(z * 0.12) * 0.92 +
-    Math.sin(x * 0.31 + z * 0.24) * 0.35 +
-    Math.cos(z * 0.19 - x * 0.11) * 0.44;
-  const ridge = Math.max(0, (dist - 19.5) * 0.1);
-  return (dunes + ridge) * basinMask - 0.04;
-}
-
-interface RockSpec {
-  pos: [number, number, number];
-  scale: [number, number, number];
-  rot: [number, number, number];
-  color: string;
-}
-
-const ROCKS: ReadonlyArray<RockSpec> = [
-  { pos: [-11.4, 0.22, -7.2], scale: [1.3, 0.72, 1.0], rot: [0.1, 0.6, -0.05], color: '#8C4B24' },
-  { pos: [-12.6, 0.14, -5.8], scale: [0.65, 0.45, 0.6], rot: [0.3, 1.2, 0.1], color: '#A35A2D' },
-  { pos: [12.1, 0.35, -8.5], scale: [1.65, 0.9, 1.2], rot: [-0.08, 0.4, 0.04], color: '#7A3E1D' },
-  { pos: [13.2, 0.16, -6.9], scale: [0.75, 0.5, 0.7], rot: [0.2, 2.1, -0.1], color: '#9D572B' },
-  { pos: [-10.8, 0.2, 8.8], scale: [1.15, 0.62, 0.95], rot: [0.05, 1.7, 0.08], color: '#8C4B24' },
-  { pos: [11.6, 0.28, 8.2], scale: [1.4, 0.75, 1.1], rot: [-0.05, 0.9, 0.05], color: '#7F4220' },
-  { pos: [0.8, 0.25, -13.2], scale: [1.9, 0.95, 1.3], rot: [0.04, 0.2, -0.02], color: '#8C4B24' },
-  { pos: [-6.4, 0.15, -12.1], scale: [0.95, 0.52, 0.8], rot: [0.1, 2.4, 0.08], color: '#A85F31' },
-  { pos: [7.6, 0.14, 11.4], scale: [0.85, 0.42, 0.75], rot: [-0.1, 1.1, 0.1], color: '#9C5529' },
-  { pos: [-14.2, 0.42, 1.5], scale: [1.8, 1.0, 1.4], rot: [0.06, 0.75, -0.04], color: '#7A3E1D' },
-  { pos: [14.5, 0.32, 1.1], scale: [1.35, 0.75, 1.0], rot: [0.12, 1.9, 0.05], color: '#8E4D26' },
-  { pos: [-3.5, 0.08, 9.6], scale: [0.42, 0.24, 0.38], rot: [0.2, 0.5, 0.1], color: '#A65D30' },
-  { pos: [4.2, 0.08, 9.9], scale: [0.36, 0.2, 0.32], rot: [0.1, 1.4, -0.1], color: '#965028' },
-  { pos: [-8.9, 0.09, 2.2], scale: [0.48, 0.26, 0.4], rot: [0.15, 2.1, 0.05], color: '#A35A2D' },
-  { pos: [9.4, 0.1, -2.5], scale: [0.55, 0.28, 0.45], rot: [-0.1, 0.8, 0.12], color: '#8A4823' },
-  { pos: [-5.1, 0.07, 6.2], scale: [0.28, 0.16, 0.24], rot: [0.1, 0.9, 0.2], color: '#9A5428' },
-  { pos: [5.6, 0.07, -6.1], scale: [0.32, 0.18, 0.26], rot: [-0.1, 1.8, 0.05], color: '#A65D30' },
-];
-
-interface CraterSpec {
-  pos: [number, number, number];
+interface Crater extends GroundPoint {
   radius: number;
+  depth: number;
 }
 
-const CRATERS: ReadonlyArray<CraterSpec> = [
-  { pos: [-9.2, 0.01, -9.8], radius: 2.3 },
-  { pos: [10.4, 0.01, 4.6], radius: 1.8 },
-  { pos: [-11.5, 0.01, 4.5], radius: 1.65 },
-  { pos: [7.8, 0.01, -10.8], radius: 2.0 },
-  { pos: [-4.2, 0.01, 11.4], radius: 1.55 },
+/** Deterministic 0..1 sequence, so the landscape is the same on every load. */
+function createSequence(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state * 16807) % 2147483647;
+    return (state - 1) / 2147483646;
+  };
+}
+
+const CRATER_ANGLES: ReadonlyArray<readonly [angle: number, out: number, radius: number]> = [
+  [0.42, 3.4, 2.3],
+  [2.62, 3.1, 1.7],
+  [3.65, 4.6, 2.7],
+  [5.75, 5.2, 2.4],
+  [1.75, 5.4, 2.1],
+  [4.9, 9.5, 3.4],
 ];
 
-export function Terrain({
-  ochreTexture,
-  onTerrainClick,
-}: {
-  ochreTexture: THREE.CanvasTexture;
-  onTerrainClick: () => void;
-}) {
-  const skyTexture = useMemo(() => createSkyTexture(), []);
-  const craterDiskTexture = useMemo(() => createCraterDiskTexture(), []);
+function createCraters(clearRadius: number): Crater[] {
+  return CRATER_ANGLES.map(([angle, out, radius]) => ({
+    x: Math.cos(angle) * (clearRadius + out),
+    z: Math.sin(angle) * (clearRadius + out),
+    radius,
+    depth: radius * 0.2,
+  }));
+}
 
-  const terrainGeo = useMemo(() => {
-    const geo = new THREE.PlaneGeometry(110, 110, 72, 72);
-    geo.rotateX(-Math.PI / 2);
-    const posAttr = geo.attributes.position as THREE.BufferAttribute;
-    const colors = new Float32Array(posAttr.count * 3);
-    const baseColor = new THREE.Color('#D1976B');
-    const shadeColor = new THREE.Color('#A8683C');
-    const warmColor = new THREE.Color('#DDA77A');
-    const tmp = new THREE.Color();
-
-    for (let i = 0; i < posAttr.count; i += 1) {
-      const x = posAttr.getX(i);
-      const z = posAttr.getZ(i);
-      const y = createTerrainHeight(x, z);
-      posAttr.setY(i, y);
-
-      const n = 0.5 + 0.5 * Math.sin(x * 0.21 + z * 0.16);
-      const distFade = THREE.MathUtils.clamp(Math.hypot(x, z) / 30, 0, 1);
-      tmp.copy(baseColor).lerp(warmColor, n * 0.35).lerp(shadeColor, distFade * 0.48);
-      colors[i * 3] = tmp.r;
-      colors[i * 3 + 1] = tmp.g;
-      colors[i * 3 + 2] = tmp.b;
+function createHeightAt(clearRadius: number, craters: ReadonlyArray<Crater>) {
+  return (x: number, z: number): number => {
+    const r = Math.hypot(x, z);
+    const open = THREE.MathUtils.smoothstep(r, clearRadius, clearRadius + 12);
+    let y =
+      (Math.sin(x * 0.17 + 1.3) * Math.cos(z * 0.13) * 0.5 +
+        Math.sin(x * 0.33 + z * 0.27) * 0.22 +
+        Math.cos(z * 0.21 - x * 0.09) * 0.3) *
+      open;
+    // Low ridges rolling away into the haze.
+    const far = THREE.MathUtils.smoothstep(r, clearRadius + 10, clearRadius + 46);
+    y += Math.max(0, Math.sin(x * 0.075 + 0.6) + Math.cos(z * 0.09 + x * 0.03)) * 2.1 * far;
+    for (const crater of craters) {
+      const d = Math.hypot(x - crater.x, z - crater.z) / crater.radius;
+      if (d > 1.7) continue;
+      const bowl = d < 1 ? (d * d - 1) * crater.depth : 0;
+      const rim = Math.exp(-(((d - 1.03) / 0.2) ** 2)) * crater.depth * 0.55;
+      y += bowl + rim;
     }
+    return y;
+  };
+}
 
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geo.computeVertexNormals();
-    return geo;
+/** Rings of vertices, fine near the colony and coarse towards the horizon. */
+function createGroundGeometry(heightAt: (x: number, z: number) => number, clearRadius: number) {
+  const segments = 176;
+  const radii = [0];
+  while (radii[radii.length - 1]! < 420) {
+    const r = radii[radii.length - 1]!;
+    radii.push(r + (r < clearRadius - 1 ? 2 : r < clearRadius + 10 ? 0.32 : r * 0.05));
+  }
+  const count = radii.length * (segments + 1);
+  const positions = new Float32Array(count * 3);
+  const normals = new Float32Array(count * 3);
+  const index: number[] = [];
+  const normal = new THREE.Vector3();
+  radii.forEach((r, ring) => {
+    for (let s = 0; s <= segments; s += 1) {
+      const angle = (s / segments) * Math.PI * 2;
+      const x = Math.cos(angle) * r;
+      const z = Math.sin(angle) * r;
+      const i = (ring * (segments + 1) + s) * 3;
+      const step = 0.08;
+      normal
+        .set(
+          heightAt(x - step, z) - heightAt(x + step, z),
+          step * 2,
+          heightAt(x, z - step) - heightAt(x, z + step),
+        )
+        .normalize();
+      positions[i] = x;
+      positions[i + 1] = heightAt(x, z);
+      positions[i + 2] = z;
+      normals[i] = normal.x;
+      normals[i + 1] = normal.y;
+      normals[i + 2] = normal.z;
+      if (ring > 0 && s < segments) {
+        const outer = ring * (segments + 1) + s;
+        const inner = outer - segments - 1;
+        index.push(inner, inner + 1, outer, outer, inner + 1, outer + 1);
+      }
+    }
+  });
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geometry.setIndex(index);
+  return geometry;
+}
+
+/** A weathered boulder: a ball knocked out of shape, shaded smoothly like the artwork's clay. */
+function createRockGeometry(): THREE.BufferGeometry {
+  const ball = new THREE.IcosahedronGeometry(1, 4);
+  ball.deleteAttribute('uv');
+  ball.deleteAttribute('normal');
+  // Shared corners are what make the shading smooth.
+  const geometry = mergeVertices(ball);
+  ball.dispose();
+  const position = geometry.getAttribute('position');
+  const v = new THREE.Vector3();
+  for (let i = 0; i < position.count; i += 1) {
+    v.fromBufferAttribute(position, i);
+    const dent =
+      0.86 +
+      0.13 * Math.sin(v.x * 3.1 + v.y * 2.3) +
+      0.1 * Math.sin(v.y * 4.7 - v.z * 3.3) +
+      0.05 * Math.sin(v.z * 8.1 + v.x * 6.2) +
+      0.025 * Math.sin(v.x * 15.3 - v.y * 12.7);
+    v.multiplyScalar(dent);
+    position.setXYZ(i, v.x, v.y, v.z);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+interface Rock extends GroundPoint {
+  y: number;
+  size: number;
+  squash: number;
+  spin: number;
+}
+
+function createRocks(
+  clearRadius: number,
+  heightAt: (x: number, z: number) => number,
+  keepClear: ReadonlyArray<GroundPoint>,
+): Rock[] {
+  const next = createSequence(4242);
+  const rocks: Rock[] = [];
+  const add = (r: number, size: number) => {
+    const angle = next() * Math.PI * 2;
+    const x = Math.cos(angle) * r;
+    const z = Math.sin(angle) * r;
+    if (keepClear.some((p) => Math.hypot(p.x - x, p.z - z) < 2.7 + size)) return;
+    rocks.push({ x, z, y: heightAt(x, z), size, squash: 0.55 + next() * 0.25, spin: next() * 6.28 });
+  };
+  for (let i = 0; i < 26; i += 1) add(clearRadius + 2 + next() * 22, 0.3 + next() ** 2 * 0.75);
+  for (let i = 0; i < 110; i += 1) add(4 + next() * (clearRadius + 16), 0.05 + next() ** 3 * 0.16);
+  return rocks;
+}
+
+/** Mars at dusk. `sites` are the building plots, kept free of rocks and dunes. */
+export function Terrain({ sites }: { sites: ReadonlyArray<GroundPoint> }) {
+  const rocksRef = useRef<THREE.InstancedMesh>(null);
+  const rockShadowsRef = useRef<THREE.InstancedMesh>(null);
+
+  const clearRadius = useMemo(
+    () => sites.reduce((max, site) => Math.max(max, Math.hypot(site.x, site.z)), 6) + 2.6,
+    [sites],
+  );
+  const landscape = useMemo(() => {
+    const heightAt = createHeightAt(clearRadius, createCraters(clearRadius));
+    return { heightAt, rocks: createRocks(clearRadius, heightAt, sites) };
+  }, [clearRadius, sites]);
+
+  const groundGeometry = useDisposable(
+    () => createGroundGeometry(landscape.heightAt, clearRadius),
+    [landscape, clearRadius],
+  );
+  const rockGeometry = useDisposable(createRockGeometry, []);
+  const dust = useDisposable(createDustTexture, []);
+  const groundMaterial = useDisposable(() => createGroundMaterial(dust), [dust]);
+  const rockMaterial = useDisposable(() => createClayMaterial({ color: '#B4703F', haze: 0.85 }), []);
+  const shadowMaterial = useDisposable(() => createBlobShadowMaterial(0.5), []);
+  const shadowGeometry = useDisposable(() => {
+    const geometry = new THREE.PlaneGeometry(2, 2);
+    geometry.rotateX(-Math.PI / 2);
+    return geometry;
   }, []);
 
-  const rockGeo = useMemo(() => new THREE.DodecahedronGeometry(0.65, 1), []);
-  const craterGeo = useMemo(() => new THREE.CircleGeometry(1, 32), []);
-  const skyGeo = useMemo(() => new THREE.SphereGeometry(68, 24, 20), []);
+  useLayoutEffect(() => {
+    const rocks = rocksRef.current;
+    const shadows = rockShadowsRef.current;
+    if (!rocks || !shadows) return;
+    const dummy = new THREE.Object3D();
+    landscape.rocks.forEach((rock, i) => {
+      dummy.position.set(rock.x, rock.y + rock.size * rock.squash * 0.35, rock.z);
+      dummy.rotation.set(0, rock.spin, 0);
+      dummy.scale.set(rock.size, rock.size * rock.squash, rock.size * 0.85);
+      dummy.updateMatrix();
+      rocks.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(rock.x + rock.size * 0.35, rock.y + 0.03, rock.z - rock.size * 0.2);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(rock.size * 1.55, 1, rock.size * 1.25);
+      dummy.updateMatrix();
+      shadows.setMatrixAt(i, dummy.matrix);
+    });
+    rocks.instanceMatrix.needsUpdate = true;
+    shadows.instanceMatrix.needsUpdate = true;
+    rocks.computeBoundingSphere();
+    shadows.computeBoundingSphere();
+  }, [landscape]);
 
-  useEffect(() => {
-    return () => {
-      skyTexture.dispose();
-      craterDiskTexture.dispose();
-      terrainGeo.dispose();
-      rockGeo.dispose();
-      craterGeo.dispose();
-      skyGeo.dispose();
-    };
-  }, [skyTexture, craterDiskTexture, terrainGeo, rockGeo, craterGeo, skyGeo]);
-
+  const rockCount = landscape.rocks.length;
   return (
     <group>
-      {/* Warm dusk sky dome */}
-      <mesh geometry={skyGeo} scale={[-1, 1, 1]} frustumCulled={false}>
-        <meshBasicMaterial map={skyTexture} side={THREE.BackSide} depthWrite={false} fog={false} />
-      </mesh>
-
-      {/* Main planetary terrain with organic dusty Mars noise */}
-      <mesh
-        geometry={terrainGeo}
-        receiveShadow
-        onClick={(e) => {
-          e.stopPropagation();
-          onTerrainClick();
-        }}
-      >
-        <meshStandardMaterial
-          map={ochreTexture}
-          vertexColors
-          roughness={0.95}
-          metalness={0.02}
-        />
-      </mesh>
-
-      {/* Subtle colony ground shadow halo */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.02, 0]}>
-        <ringGeometry args={[2.2, 8.9, 6]} />
-        <meshBasicMaterial
-          color="#5c2d14"
-          transparent
-          opacity={0.22}
-          depthWrite={false}
-        />
-      </mesh>
-
-      {/* Flush recessed gradient crater disks (zero floating torus donuts) */}
-      {CRATERS.map((crater, idx) => (
-        <mesh
-          key={idx}
-          geometry={craterGeo}
-          position={crater.pos}
-          rotation={[-Math.PI / 2, 0, 0]}
-          scale={crater.radius}
-        >
-          <meshBasicMaterial
-            map={craterDiskTexture}
-            transparent
-            depthWrite={false}
-          />
-        </mesh>
-      ))}
-
-      {/* Rounded low-poly ochre boulders & pebbles */}
-      {ROCKS.map((rock, idx) => (
-        <mesh
-          key={idx}
-          geometry={rockGeo}
-          position={rock.pos}
-          scale={rock.scale}
-          rotation={rock.rot}
-          castShadow
-          receiveShadow
-        >
-          <meshStandardMaterial color={rock.color} roughness={0.92} metalness={0.02} />
-        </mesh>
-      ))}
+      <mesh geometry={groundGeometry} material={groundMaterial} />
+      <instancedMesh
+        key={`shadows-${rockCount}`}
+        ref={rockShadowsRef}
+        args={[shadowGeometry, shadowMaterial, rockCount]}
+        renderOrder={1}
+      />
+      <instancedMesh
+        key={`rocks-${rockCount}`}
+        ref={rocksRef}
+        args={[rockGeometry, rockMaterial, rockCount]}
+      />
     </group>
   );
 }

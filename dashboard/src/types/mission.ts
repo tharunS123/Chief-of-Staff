@@ -14,7 +14,7 @@ export interface AgentSpec {
   tier: DiscoveryTier;
   isHub: boolean; // true only for 'chief-of-staff'
   sourcePath: string; // repo-relative or '~/...' redacted path
-  sectorIndex: number; // 0 = hub, 1..n = deterministic outer ring slot
+  sectorIndex: number; // 0 = hub, 1..n = roster order; does not decide where a building stands
 }
 
 export interface DoneWhenCheck {
@@ -76,8 +76,8 @@ export interface RunSession {
   id: string; // safe slug matching /^[a-zA-Z0-9_-]{1,80}$/
   label: string;
   source: 'demo' | 'antigravity' | 'claude';
-  repoName: string;
-  repoPathRedacted: string; // '~/Developer/Chief-of-Staff' etc.
+  repoName: string; // the session's own project
+  repoPathRedacted: string; // '~/Developer/Chief-of-Staff' etc.; '' when the log does not say
   prompt: string;
   jobSize: JobSize;
   phase: WorkflowPhase;
@@ -87,7 +87,7 @@ export interface RunSession {
   clarifyingAnswers: string[];
   activeAgentCount: number; // max concurrent specialists (CoS caps at 3)
   totalAgentRuns: number; // CoS asks user before > 6
-  git: GitSummary;
+  git: GitSummary; // other projects: branch from the log only, no status/commits, available: false
 }
 
 export interface MissionEvent {
@@ -139,6 +139,10 @@ export interface SessionSummary {
   updatedAt: string;
   taskCount: number;
   blockedCount: number;
+  repoName: string; // the session's OWN project, not necessarily the watched repo
+  repoPathRedacted: string; // '~/Developer/Other' etc.; '' when the log does not say
+  branch: string | null; // last branch in the session's log; null when unknown or detached
+  isWatchedRepo: boolean; // true when the session ran inside the watched repo
 }
 
 export interface SessionsResponse {

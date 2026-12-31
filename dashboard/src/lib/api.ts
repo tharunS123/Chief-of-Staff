@@ -2,29 +2,43 @@ import type {
   ApiError,
   HealthResponse,
   MissionControlSnapshot,
+  MissionEvent,
   SessionsResponse,
+  SessionSummary,
 } from '../types/mission';
 
-const DEFAULT_TIMEOUT_MS = 1800;
+const HEALTH_TIMEOUT_MS = 3_000;
+const SESSIONS_TIMEOUT_MS = 10_000;
+/** Long logs can take a while to read; a slow answer is not a dead watcher. */
+const SNAPSHOT_TIMEOUT_MS = 20_000;
+
+export type MissionErrorCode =
+  | ApiError['error']['code']
+  | 'NETWORK_ERROR'
+  | 'TIMEOUT'
+  | 'UNREACHABLE'
+  | 'INVALID_PAYLOAD'
+  | 'HTTP_ERROR';
 
 export class MissionApiError extends Error {
   public readonly status: number;
-  public readonly code: ApiError['error']['code'] | 'NETWORK_ERROR' | 'TIMEOUT' | 'INVALID_PAYLOAD';
+  public readonly code: MissionErrorCode;
   public readonly retryable: boolean;
 
   constructor(
     message: string,
-    options: {
-      status: number;
-      code: MissionApiError['code'];
-      retryable: boolean;
-    },
+    options: { status: number; code: MissionErrorCode; retryable: boolean },
   ) {
     super(message);
     this.name = 'MissionApiError';
     this.status = options.status;
     this.code = options.code;
     this.retryable = options.retryable;
+  }
+
+  /** True when nothing answered, as opposed to the watcher answering with a problem. */
+  get isUnreachable(): boolean {
+    return this.code === 'NETWORK_ERROR' || this.code === 'TIMEOUT' || this.code === 'UNREACHABLE';
   }
 }
 
@@ -37,35 +51,69 @@ function isApiErrorBody(value: unknown): value is ApiError {
   return typeof value.error.message === 'string' && typeof value.error.code === 'string';
 }
 
-function isValidSnapshot(value: unknown): value is MissionControlSnapshot {
+export function isValidSnapshot(value: unknown): value is MissionControlSnapshot {
   if (!isRecord(value)) return false;
   return (
     value.schemaVersion === '1.0' &&
     (value.mode === 'demo' || value.mode === 'live') &&
     typeof value.revision === 'number' &&
     isRecord(value.session) &&
+    isRecord(value.session.git) &&
     Array.isArray(value.agents) &&
     Array.isArray(value.tasks) &&
     Array.isArray(value.recentEvents) &&
+    Array.isArray(value.warnings) &&
     isRecord(value.counts)
   );
 }
 
+export function isValidEvent(value: unknown): value is MissionEvent {
+  return (
+    isRecord(value) &&
+    typeof value.seq === 'number' &&
+    typeof value.kind === 'string' &&
+    typeof value.timestamp === 'string'
+  );
+}
+
+/** Fills fields an older watcher does not send, and drops rows that cannot be opened. */
+export function normalizeSessionSummary(value: unknown): SessionSummary | null {
+  if (!isRecord(value) || typeof value.id !== 'string' || value.id === '') return null;
+  const text = (field: unknown): string => (typeof field === 'string' ? field : '');
+  const count = (field: unknown): number => (typeof field === 'number' && field > 0 ? field : 0);
+  return {
+    id: value.id,
+    label: text(value.label),
+    source: value.source === 'antigravity' ? 'antigravity' : 'claude',
+    phase: (text(value.phase) || 'orient') as SessionSummary['phase'],
+    updatedAt: text(value.updatedAt),
+    taskCount: count(value.taskCount),
+    blockedCount: count(value.blockedCount),
+    repoName: text(value.repoName),
+    repoPathRedacted: text(value.repoPathRedacted),
+    branch: text(value.branch) || null,
+    isWatchedRepo: value.isWatchedRepo === true,
+  };
+}
+
+function invalidPayload(message: string, status = 200): MissionApiError {
+  return new MissionApiError(message, { status, code: 'INVALID_PAYLOAD', retryable: true });
+}
+
 async function fetchJson(
   url: string,
-  options?: { signal?: AbortSignal; timeoutMs?: number },
+  options: { signal?: AbortSignal; timeoutMs: number },
 ): Promise<unknown> {
   const controller = new AbortController();
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let timedOut = false;
 
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, options.timeoutMs);
 
   const forwardAbort = () => controller.abort();
-  if (options?.signal) {
+  if (options.signal) {
     if (options.signal.aborted) {
       clearTimeout(timer);
       throw new DOMException('Request aborted', 'AbortError');
@@ -82,16 +130,11 @@ async function fetchJson(
 
     const text = await response.text();
     let parsed: unknown = null;
-    if (text.length > 0) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        throw new MissionApiError('Watcher returned malformed JSON.', {
-          status: response.status,
-          code: 'INVALID_PAYLOAD',
-          retryable: true,
-        });
-      }
+    let isJson = true;
+    try {
+      parsed = text.length > 0 ? JSON.parse(text) : null;
+    } catch {
+      isJson = false;
     }
 
     if (!response.ok) {
@@ -102,61 +145,57 @@ async function fetchJson(
           retryable: Boolean(parsed.error.retryable),
         });
       }
+      // The dev proxy answers 5xx on its own when the watcher is down.
+      const isProxyFailure = response.status >= 500;
       throw new MissionApiError(`Watcher request failed (${response.status}).`, {
         status: response.status,
-        code: 'INTERNAL_ERROR',
-        retryable: response.status >= 500,
+        code: isProxyFailure ? 'UNREACHABLE' : 'HTTP_ERROR',
+        retryable: isProxyFailure,
       });
     }
 
+    if (!isJson) throw invalidPayload('Watcher returned malformed JSON.', response.status);
     return parsed;
   } catch (err) {
     if (err instanceof MissionApiError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
-      if (timedOut) {
-        throw new MissionApiError('Watcher request timed out.', {
-          status: 0,
-          code: 'TIMEOUT',
-          retryable: true,
-        });
-      }
-      throw err;
+      if (!timedOut) throw err;
+      throw new MissionApiError('Watcher request timed out.', {
+        status: 0,
+        code: 'TIMEOUT',
+        retryable: true,
+      });
     }
-    throw new MissionApiError('Local watcher is unreachable at 127.0.0.1:4174.', {
+    throw new MissionApiError('Live Watcher is unreachable.', {
       status: 0,
       code: 'NETWORK_ERROR',
       retryable: true,
     });
   } finally {
     clearTimeout(timer);
-    if (options?.signal) {
-      options.signal.removeEventListener('abort', forwardAbort);
-    }
+    options.signal?.removeEventListener('abort', forwardAbort);
   }
 }
 
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  const data = await fetchJson('/api/health', { signal, timeoutMs: 1200 });
+  const data = await fetchJson('/api/health', { signal, timeoutMs: HEALTH_TIMEOUT_MS });
   if (!isRecord(data) || data.ok !== true || !isRecord(data.sources)) {
-    throw new MissionApiError('Invalid /api/health payload.', {
-      status: 200,
-      code: 'INVALID_PAYLOAD',
-      retryable: true,
-    });
+    throw invalidPayload('Invalid /api/health payload.');
   }
   return data as unknown as HealthResponse;
 }
 
 export async function fetchSessions(signal?: AbortSignal): Promise<SessionsResponse> {
-  const data = await fetchJson('/api/sessions', { signal });
+  const data = await fetchJson('/api/sessions', { signal, timeoutMs: SESSIONS_TIMEOUT_MS });
   if (!isRecord(data) || !Array.isArray(data.sessions)) {
-    throw new MissionApiError('Invalid /api/sessions payload.', {
-      status: 200,
-      code: 'INVALID_PAYLOAD',
-      retryable: true,
-    });
+    throw invalidPayload('Invalid /api/sessions payload.');
   }
-  return data as unknown as SessionsResponse;
+  return {
+    sessions: data.sessions
+      .map(normalizeSessionSummary)
+      .filter((session): session is SessionSummary => session !== null),
+    defaultSessionId: typeof data.defaultSessionId === 'string' ? data.defaultSessionId : null,
+  };
 }
 
 export async function fetchSnapshot(
@@ -164,14 +203,8 @@ export async function fetchSnapshot(
   signal?: AbortSignal,
 ): Promise<MissionControlSnapshot> {
   const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
-  const data = await fetchJson(`/api/snapshot${query}`, { signal });
-  if (!isValidSnapshot(data)) {
-    throw new MissionApiError('Invalid /api/snapshot payload.', {
-      status: 200,
-      code: 'INVALID_PAYLOAD',
-      retryable: true,
-    });
-  }
+  const data = await fetchJson(`/api/snapshot${query}`, { signal, timeoutMs: SNAPSHOT_TIMEOUT_MS });
+  if (!isValidSnapshot(data)) throw invalidPayload('Invalid /api/snapshot payload.');
   return data;
 }
 

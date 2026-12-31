@@ -1,24 +1,45 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Canvas } from '@react-three/fiber';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { Loader2 } from 'lucide-react';
 import * as THREE from 'three';
-import { BOT_RENDER, CHIEF_OF_STAFF_RENDER, getAgentRender } from '../lib/renders';
 import { AgentBot } from './AgentBot';
-import { CameraRig, HYBRID_OVERVIEW_POSITION, OVERVIEW_POSITION } from './CameraRig';
+import { getSectorArt, HUB_ART, POD_EXTENT } from './artMetrics';
+import { CameraRig } from './CameraRig';
 import { CanvasErrorBoundary, WebGLContextLostOverlay } from './CanvasErrorBoundary';
+import {
+  ART_LABEL_LAYOUT,
+  ColonyLabels,
+  createLabelRegistry,
+  LabelProjector,
+  type LabelLayout,
+} from './ColonyLabels';
+import { useColonyModel, type ColonySector } from './colonyModel';
 import {
   DustMotes3D,
   HybridBotBillboard,
   HybridHubBillboard,
   HybridSectorBillboard,
-  useContactShadowTexture,
-  useCutoutTextures,
+  SceneDriver,
+  SectorPath,
 } from './DioramaBillboard';
-import { getSectorWorldPosition } from './hexMath';
+import { DUSK_BACKDROP } from './duskBackdrop';
+import { EagerResizeObserver } from './eagerResizeObserver';
+import { CAMERA_FOV_DEG, getFreeRect, type FramedItem } from './framing';
 import { HubLander } from './HubLander';
+import {
+  getColonyShape,
+  HUB_BASE_WIDTH,
+  HUB_POINT,
+  SECTOR_BASE_WIDTH,
+  type GroundPoint,
+} from './placement';
 import { SectorModule } from './SectorModule';
 import { Terrain } from './Terrain';
 import { createColonyTextureSet } from './textures';
-import type { MissionControlSnapshot, TaskNode } from '../types/mission';
+import { useCutoutTextures, type CutoutTextures } from './useCutoutTextures';
+import { useElementSize, useViewInsets } from './useViewport';
+import type { ViewInsets } from './viewInsets';
+import type { MissionControlSnapshot } from '../types/mission';
 
 export type ColonyRenderStyle = 'hybrid' | 'mesh';
 
@@ -32,77 +53,177 @@ interface ColonySceneProps {
   onSelectSector: (agentName: string, taskId: string | null) => void;
   onResetSelection: () => void;
   fallbackHeader?: React.ReactNode;
+  /** HUD coverage in CSS px; defaults to the HUD's resting layout for the current width. */
+  viewInsets?: ViewInsets;
 }
 
-function HybridWorldContents({
-  snapshot,
-  specialists,
-  taskByAgent,
-  selectedTaskId,
-  reducedMotion,
-  isLoading,
-  onSelectSector,
-  onResetSelection,
-}: {
-  snapshot: MissionControlSnapshot;
-  specialists: MissionControlSnapshot['agents'];
-  taskByAgent: Map<string, TaskNode>;
+interface WorldProps {
+  sectors: ReadonlyArray<ColonySector>;
   selectedTaskId: string | null;
   reducedMotion: boolean;
   isLoading: boolean;
   onSelectSector: (agentName: string, taskId: string | null) => void;
   onResetSelection: () => void;
-}) {
-  const cutoutTextures = useCutoutTextures();
-  const shadowTexture = useContactShadowTexture();
+  onReady: () => void;
+}
 
-  const hubTexture = cutoutTextures.get(CHIEF_OF_STAFF_RENDER.cutoutUrl) ?? null;
-  const botTexture = cutoutTextures.get(BOT_RENDER.cutoutUrl) ?? null;
+/** Tells the page the first full frame is up. */
+function ReadySignal({ ready, onReady }: { ready: boolean; onReady: () => void }) {
+  const sent = useRef(false);
+  useFrame(() => {
+    if (!ready || sent.current) return;
+    sent.current = true;
+    onReady();
+  });
+  return null;
+}
 
+/** The rendered artwork standing in a real 3D landscape. Placeholders hold each place until it loads. */
+function ArtWorld({
+  textures,
+  sectors,
+  selectedTaskId,
+  reducedMotion,
+  isLoading,
+  onSelectSector,
+  onResetSelection,
+  onReady,
+}: WorldProps & { textures: CutoutTextures }) {
   return (
     <>
-      <DustMotes3D reducedMotion={reducedMotion} />
-
+      <ReadySignal ready={textures.settled} onReady={onReady} />
+      <DustMotes3D />
       <HybridHubBillboard
-        phase={snapshot.session.phase}
-        texture={hubTexture}
-        shadowTexture={shadowTexture}
-        reducedMotion={reducedMotion}
+        textures={textures}
         isLoading={isLoading}
+        reducedMotion={reducedMotion}
         onSelect={onResetSelection}
       />
-
-      {specialists.map((agent) => {
-        const agentTask = taskByAgent.get(agent.name) ?? null;
-        const isSelected = Boolean(agentTask && agentTask.id === selectedTaskId);
-        const renderAsset = getAgentRender(agent.name);
-        const sectorTex = cutoutTextures.get(renderAsset.cutoutUrl) ?? null;
-        return (
-          <group key={agent.name}>
-            <HybridSectorBillboard
-              agent={agent}
-              task={agentTask}
-              texture={sectorTex}
-              shadowTexture={shadowTexture}
-              isSelected={isSelected}
-              reducedMotion={reducedMotion}
-              onSelect={onSelectSector}
-            />
+      {sectors.map((sector, index) => (
+        <group key={sector.agent.name}>
+          <SectorPath sector={sector} />
+          <HybridSectorBillboard
+            sector={sector}
+            textures={textures}
+            isSelected={sector.task !== null && sector.task.id === selectedTaskId}
+            reducedMotion={reducedMotion}
+            onSelect={onSelectSector}
+          />
+          {sector.task && (
             <HybridBotBillboard
-              agent={agent}
-              task={agentTask}
-              texture={botTexture}
-              shadowTexture={shadowTexture}
-              isSelected={isSelected}
+              sector={sector}
+              status={sector.task.status}
+              phase={index * 1.37}
+              textures={textures}
               reducedMotion={reducedMotion}
               onSelect={onSelectSector}
             />
+          )}
+        </group>
+      ))}
+    </>
+  );
+}
+
+/** Plain modelled shapes, lit and tone-mapped the usual way. */
+function MeshWorld({
+  sectors,
+  selectedTaskId,
+  reducedMotion,
+  isLoading,
+  onSelectSector,
+  onResetSelection,
+  onReady,
+}: WorldProps) {
+  const textures = useMemo(() => createColonyTextureSet(), []);
+  useEffect(() => () => textures.dispose(), [textures]);
+  return (
+    <>
+      <ReadySignal ready onReady={onReady} />
+      <ambientLight intensity={0.72} color="#fff1e2" />
+      <hemisphereLight args={['#b8d0eb', '#a6633a', 1.25]} />
+      <directionalLight
+        position={[-14, 18, 12]}
+        intensity={2.05}
+        color="#ffe5c4"
+        castShadow
+        shadow-mapSize-width={2048}
+        shadow-mapSize-height={2048}
+        shadow-camera-left={-18}
+        shadow-camera-right={18}
+        shadow-camera-top={18}
+        shadow-camera-bottom={-18}
+        shadow-camera-near={2}
+        shadow-camera-far={56}
+        shadow-bias={-0.0004}
+      />
+      <directionalLight position={[13, 9, -11]} intensity={0.95} color="#93c5fd" />
+      <mesh rotation-x={-Math.PI / 2} position-y={0.015} receiveShadow raycast={() => null}>
+        <planeGeometry args={[44, 44]} />
+        <shadowMaterial color="#210e06" opacity={0.42} />
+      </mesh>
+      <HubLander reducedMotion={reducedMotion} isLoading={isLoading} textures={textures} onSelect={onResetSelection} />
+      {sectors.map((sector, index) => {
+        const isSelected = sector.task !== null && sector.task.id === selectedTaskId;
+        return (
+          <group key={sector.agent.name}>
+            <SectorModule
+              agent={sector.agent}
+              place={sector.place}
+              task={sector.task}
+              isSelected={isSelected}
+              reducedMotion={reducedMotion}
+              textures={textures}
+              onSelect={onSelectSector}
+            />
+            {sector.task && (
+              <AgentBot
+                agent={sector.agent}
+                place={sector.place}
+                phase={index}
+                task={sector.task}
+                isSelected={isSelected}
+                reducedMotion={reducedMotion}
+                onSelect={onSelectSector}
+              />
+            )}
           </group>
         );
       })}
     </>
   );
 }
+
+/** Reports a lost WebGL context. Lives inside the canvas so it lets go before the canvas does. */
+function ContextWatcher({ onLost }: { onLost: () => void }) {
+  const canvas = useThree((state) => state.gl.domElement);
+  useEffect(() => {
+    const handleLost = (event: Event) => {
+      event.preventDefault();
+      onLost();
+    };
+    canvas.addEventListener('webglcontextlost', handleLost);
+    return () => canvas.removeEventListener('webglcontextlost', handleLost);
+  }, [canvas, onLost]);
+  return null;
+}
+
+/** Measure at once and without delay, so the renderer starts even while the page is hidden. */
+const CANVAS_RESIZE = { scroll: false, debounce: 0, polyfill: EagerResizeObserver };
+
+const HUB_FRAME: FramedItem = {
+  ...HUB_POINT,
+  halfWidth: HUB_BASE_WIDTH / 2,
+  up: HUB_ART.up,
+  down: HUB_ART.down,
+};
+
+function toFramedItem([agentName, place]: readonly [string, GroundPoint]): FramedItem {
+  const extent = getSectorArt(agentName) ?? POD_EXTENT;
+  return { ...place, halfWidth: SECTOR_BASE_WIDTH * 0.6, up: extent.up, down: extent.down };
+}
+
+const MESH_LABEL_LAYOUT: LabelLayout = { hub: 2.75, sector: -1.42, getBeacon: () => 2.9 };
 
 export function ColonyScene({
   snapshot,
@@ -114,200 +235,114 @@ export function ColonyScene({
   onSelectSector,
   onResetSelection,
   fallbackHeader,
+  viewInsets,
 }: ColonySceneProps) {
   const [contextLost, setContextLost] = useState(false);
   const [canvasKey, setCanvasKey] = useState(0);
-  const cleanupContextListenersRef = useRef<(() => void) | null>(null);
-  const isHybrid = renderStyle === 'hybrid';
+  const frameRef = useRef<HTMLDivElement>(null);
+  const isArt = renderStyle === 'hybrid';
+  const cutouts = useCutoutTextures(isArt);
 
-  // Memoized procedural PBR textures disposed cleanly on unmount.
-  const textures = useMemo(() => createColonyTextureSet(), []);
-  useEffect(() => {
-    return () => {
-      textures.dispose();
-    };
-  }, [textures]);
+  // The lost-context screen replaces the frame, so recovery brings a new element to measure.
+  const viewport = useElementSize(frameRef, contextLost);
+  const insets = useViewInsets(viewport.width, viewInsets);
+  const free = getFreeRect(viewport, insets);
+  const shape = getColonyShape(free.width, free.height);
+  const { sectors, placements, selectedAgentName } = useColonyModel(snapshot, selectedTaskId, shape);
+  const items = useMemo(() => [HUB_FRAME, ...Array.from(placements, toFramedItem)], [placements]);
 
-  useEffect(() => {
-    return () => {
-      cleanupContextListenersRef.current?.();
-      cleanupContextListenersRef.current = null;
-    };
-  }, [canvasKey]);
+  // Each canvas (first load, switch of style, recovery) announces its own first frame.
+  const canvasId = `${renderStyle}-${canvasKey}`;
+  const [readyId, setReadyId] = useState<string | null>(null);
+  const handleReady = useCallback(() => setReadyId(canvasId), [canvasId]);
+  const handleLost = useCallback(() => setContextLost(true), []);
+  const registry = useMemo(() => createLabelRegistry(), []);
 
-  const specialists = useMemo(
-    () => snapshot.agents.filter((a) => !a.isHub),
-    [snapshot.agents],
-  );
-
-  const taskByAgent = useMemo(() => {
-    const priority: Record<TaskNode['status'], number> = {
-      blocked: 8,
-      working: 7,
-      verifying: 6,
-      briefing: 5,
-      returning: 4,
-      partial: 3,
-      queued: 2,
-      done: 1,
-    };
-    const map = new Map<string, TaskNode>();
-    for (const task of snapshot.tasks) {
-      if (task.archived) continue;
-      const existing = map.get(task.agentName);
-      if (!existing || priority[task.status] > priority[existing.status]) {
-        map.set(task.agentName, task);
-      }
-    }
-    return map;
-  }, [snapshot.tasks]);
-
-  const selectedTask = useMemo(
-    () => snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null,
-    [snapshot.tasks, selectedTaskId],
-  );
-
-  const focusWorldPos = useMemo<[number, number, number] | null>(() => {
-    if (!selectedTask) return null;
-    const agent = snapshot.agents.find((a) => a.name === selectedTask.agentName);
-    if (!agent || agent.isHub) return null;
-    return getSectorWorldPosition(agent.sectorIndex);
-  }, [selectedTask, snapshot.agents]);
+  const world: WorldProps = {
+    sectors,
+    selectedTaskId,
+    reducedMotion,
+    isLoading,
+    onSelectSector,
+    onResetSelection,
+    onReady: handleReady,
+  };
 
   if (contextLost) {
     return (
       <WebGLContextLostOverlay
         onReload={() => {
           setContextLost(false);
-          setCanvasKey((k) => k + 1);
+          setCanvasKey((key) => key + 1);
         }}
       />
     );
   }
 
-  const initialCameraPos = isHybrid ? HYBRID_OVERVIEW_POSITION : OVERVIEW_POSITION;
-
   return (
     <CanvasErrorBoundary fallbackHeader={fallbackHeader}>
       <div
-        className="h-full w-full"
-        aria-label={
-          isHybrid
-            ? 'Interactive Hybrid HD-2D Chief of Staff colony map'
-            : 'Interactive 3D Chief of Staff colony map'
-        }
+        ref={frameRef}
+        role="region"
+        aria-label={isArt ? 'Interactive 3D Chief of Staff colony' : 'Interactive colony in plain 3D shapes'}
+        // `isolate` keeps every label and beacon in here below the HUD, whatever its z-index.
+        className="relative isolate z-0 h-full w-full overflow-hidden"
+        style={{ background: DUSK_BACKDROP }}
+        onWheel={(event) => {
+          // Labels sit over the canvas; let scrolling on one zoom the scene like anywhere else.
+          const label = (event.target as Element).closest('button');
+          const canvas = label && frameRef.current?.querySelector('canvas');
+          if (canvas) canvas.dispatchEvent(new WheelEvent('wheel', event.nativeEvent));
+        }}
       >
         <Canvas
-          key={canvasKey}
-          shadows="percentage"
+          key={canvasId}
+          shadows={!isArt}
           dpr={[1, 2]}
-          camera={{ position: [...initialCameraPos], fov: 42, near: 0.1, far: 140 }}
-          gl={{
-            toneMapping: THREE.ACESFilmicToneMapping,
-            toneMappingExposure: 1.06,
-          }}
-          onCreated={({ gl }) => {
-            gl.shadowMap.enabled = true;
-            gl.shadowMap.type = THREE.PCFSoftShadowMap;
-            cleanupContextListenersRef.current?.();
-            const canvas = gl.domElement;
-            const handleLost = (event: Event) => {
-              event.preventDefault();
-              setContextLost(true);
-            };
-            const handleRestored = () => {
-              setContextLost(false);
-            };
-            canvas.addEventListener('webglcontextlost', handleLost, false);
-            canvas.addEventListener('webglcontextrestored', handleRestored, false);
-            cleanupContextListenersRef.current = () => {
-              canvas.removeEventListener('webglcontextlost', handleLost, false);
-              canvas.removeEventListener('webglcontextrestored', handleRestored, false);
-            };
+          resize={CANVAS_RESIZE}
+          camera={{ fov: CAMERA_FOV_DEG, near: 1, far: 600 }}
+          gl={{ toneMapping: isArt ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping }}
+          onPointerMissed={(event) => {
+            if (event.type === 'click') onResetSelection();
           }}
         >
-          {/* Warm dusk atmosphere haze matching Nano Banana + Bot Crossing aesthetic */}
-          <color attach="background" args={['#1e293b']} />
-          <fog attach="fog" args={['#c88b5b', 24, 62]} />
-
-          {/* Boosted warm golden-hour key + cool fill lighting */}
-          <ambientLight intensity={0.72} color="#fff1e2" />
-          <hemisphereLight args={['#b8d0eb', '#a6633a', 1.25]} />
-          <directionalLight
-            position={[14, 18, 12]}
-            intensity={2.05}
-            color="#ffe5c4"
-            castShadow
-            shadow-mapSize-width={2048}
-            shadow-mapSize-height={2048}
-            shadow-camera-left={-16}
-            shadow-camera-right={16}
-            shadow-camera-top={16}
-            shadow-camera-bottom={-16}
-            shadow-camera-near={2}
-            shadow-camera-far={48}
-            shadow-bias={-0.0004}
-          />
-          <directionalLight position={[-13, 9, -11]} intensity={0.95} color="#93c5fd" />
-          <directionalLight position={[10, 6, -14]} intensity={0.52} color="#fbbf24" />
-
-          {/* Organic Mars terrain + sky dome + flush craters */}
-          <Terrain ochreTexture={textures.ochreTerrain} onTerrainClick={onResetSelection} />
-
-          {isHybrid ? (
-            <HybridWorldContents
-              snapshot={snapshot}
-              specialists={specialists}
-              taskByAgent={taskByAgent}
-              selectedTaskId={selectedTaskId}
-              reducedMotion={reducedMotion}
-              isLoading={isLoading}
-              onSelectSector={onSelectSector}
-              onResetSelection={onResetSelection}
-            />
-          ) : (
-            <>
-              <HubLander
-                phase={snapshot.session.phase}
-                reducedMotion={reducedMotion}
-                isLoading={isLoading}
-                textures={textures}
-                onSelect={onResetSelection}
-              />
-
-              {specialists.map((agent) => {
-                const agentTask = taskByAgent.get(agent.name) ?? null;
-                const isSelected = Boolean(agentTask && agentTask.id === selectedTaskId);
-                return (
-                  <group key={agent.name}>
-                    <SectorModule
-                      agent={agent}
-                      task={agentTask}
-                      isSelected={isSelected}
-                      reducedMotion={reducedMotion}
-                      textures={textures}
-                      onSelect={onSelectSector}
-                    />
-                    <AgentBot
-                      agent={agent}
-                      task={agentTask}
-                      isSelected={isSelected}
-                      reducedMotion={reducedMotion}
-                      onSelect={onSelectSector}
-                    />
-                  </group>
-                );
-              })}
-            </>
-          )}
-
+          <ContextWatcher onLost={handleLost} />
           <CameraRig
-            focusWorldPos={focusWorldPos}
+            items={items}
+            placements={placements}
+            insets={insets}
             focusNonce={focusNonce}
+            focusAgentName={selectedAgentName}
             reducedMotion={reducedMotion}
-            isHybrid={isHybrid}
+            limits={isArt ? 'art' : 'mesh'}
           />
+          <SceneDriver reducedMotion={reducedMotion} />
+          <Terrain sites={items} />
+          {isArt ? <ArtWorld {...world} textures={cutouts} /> : <MeshWorld {...world} />}
+          <LabelProjector registry={registry} />
         </Canvas>
+
+        <ColonyLabels
+          registry={registry}
+          sectors={sectors}
+          phase={snapshot.session.phase}
+          layout={isArt ? ART_LABEL_LAYOUT[shape] : MESH_LABEL_LAYOUT}
+          selectedTaskId={selectedTaskId}
+          stacked={viewport.width < 768}
+          onSelectSector={onSelectSector}
+          onSelectHub={onResetSelection}
+        />
+
+        {readyId !== canvasId && (
+          <div
+            role="status"
+            className="pointer-events-none absolute z-[2] inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full border border-white/15 bg-[#0e141f]/90 px-3.5 py-2 text-xs font-medium text-slate-100 shadow-lg"
+            style={{ left: free.left + free.width / 2, top: free.top + free.height / 2 }}
+          >
+            <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin text-orange-300" />
+            Loading colony…
+          </div>
+        )}
       </div>
     </CanvasErrorBoundary>
   );

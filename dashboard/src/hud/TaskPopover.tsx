@@ -1,156 +1,187 @@
-import { Archive, Crosshair, ExternalLink, AlertTriangle, Clock, X } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { X } from 'lucide-react';
 import {
   formatElapsedMs,
-  getAgentAccentHex,
+  isFinished,
+  needsYou,
   shortAgentLabel,
   STATUS_STYLES,
 } from '../lib/palette';
-import { BOT_RENDER, getAgentRender } from '../lib/renders';
-import type { AgentSpec, TaskNode } from '../types/mission';
+import type { AgentSpec, ModeSource, TaskNode } from '../types/mission';
+import { getQuestionText } from './missionStatus';
+import {
+  AgentThumb,
+  IconButton,
+  PANEL,
+  PRIMARY_BUTTON,
+  QUIET_BUTTON,
+  RelativeTime,
+  StatusWord,
+  TaskBadges,
+} from './ui';
 
 interface TaskPopoverProps {
   task: TaskNode;
-  agent: AgentSpec | null;
-  onOpen: () => void;
-  onFocus: () => void;
-  onArchive: () => void;
+  mode: ModeSource;
+  /** One wide strip, or stacked when space is tight. */
+  isWide?: boolean;
+  onOpenDetails: () => void;
+  onShowInColony: () => void;
+  onToggleArchive: () => void;
   onClose: () => void;
 }
 
+/** The selected task's card, in the bottom left corner. */
 export function TaskPopover({
   task,
-  agent,
-  onOpen,
-  onFocus,
-  onArchive,
+  mode,
+  isWide = false,
+  onOpenDetails,
+  onShowInColony,
+  onToggleArchive,
   onClose,
 }: TaskPopoverProps) {
-  const accentHex = agent ? getAgentAccentHex(agent) : '#94A3B8';
-  const style = STATUS_STYLES[task.status];
-  const renderAsset = getAgentRender(task.agentName);
+  return (
+    <CardFrame label={`Selected task: ${task.title}`} isWide={isWide}>
+      <div className="flex items-center gap-3">
+        <AgentThumb agentName={task.agentName} size={40} />
+        <div className="min-w-0 flex-1">
+          <h2 title={task.title} className="truncate text-sm font-semibold text-white">
+            {task.title}
+          </h2>
+          <p className="mt-0.5 flex items-center gap-1.5 overflow-hidden whitespace-nowrap text-xs text-slate-300">
+            <StatusWord status={task.status} />
+            <span aria-hidden="true">·</span>
+            <span className="truncate">{shortAgentLabel(task.agentName)}</span>
+            {task.elapsedMs > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{formatElapsedMs(task.elapsedMs)}</span>
+              </>
+            )}
+            <TaskBadges task={task} />
+          </p>
+        </div>
+        <IconButton label="Close task card" onClick={onClose} className="self-start">
+          <X aria-hidden="true" className="h-4 w-4" />
+        </IconButton>
+      </div>
 
+      <div className={isWide ? 'mt-2.5 flex items-center gap-4' : 'mt-2 space-y-2.5'}>
+        <div className="min-w-0 flex-1 text-xs">
+          <SecondRow task={task} mode={mode} />
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <button
+            type="button"
+            data-focus-id="card-open"
+            onClick={onOpenDetails}
+            className={`${PRIMARY_BUTTON} h-9 whitespace-nowrap px-3 text-xs`}
+          >
+            Open details
+          </button>
+          <button
+            type="button"
+            onClick={onShowInColony}
+            className={`${QUIET_BUTTON} h-9 whitespace-nowrap px-3 text-xs`}
+          >
+            Show in colony
+          </button>
+          {/* A stuck task has to stay in sight, so only finished ones can be archived. */}
+          {isFinished(task) && (
+            <button
+              type="button"
+              onClick={onToggleArchive}
+              className={`${QUIET_BUTTON} h-9 whitespace-nowrap px-3 text-xs`}
+            >
+              {task.archived ? 'Restore task' : 'Archive task'}
+            </button>
+          )}
+        </div>
+      </div>
+    </CardFrame>
+  );
+}
+
+function SecondRow({ task, mode }: { task: TaskNode; mode: ModeSource }) {
+  if (needsYou(task)) {
+    const question = getQuestionText(task);
+    return (
+      <p title={question} className="line-clamp-2 font-medium leading-4 text-amber-100">
+        {question}
+      </p>
+    );
+  }
+  // The watcher only knows "started" and "finished", so a live percentage would be made up.
+  if (mode === 'live') {
+    return (
+      <p className="text-slate-300">
+        Last update <RelativeTime iso={task.updatedAt} />
+      </p>
+    );
+  }
+  const progress = Math.max(0, Math.min(100, task.progress));
+  return (
+    <>
+      <p className="tabular-nums text-slate-300">Progress {progress}%</p>
+      <div aria-hidden="true" className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-500/30">
+        <div
+          className={`h-full rounded-full transition-[width] duration-300 ${STATUS_STYLES[task.status].barClass}`}
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+    </>
+  );
+}
+
+/** Answers a click on a building whose agent has nothing to do in this session. */
+export function AgentCard({
+  agent,
+  isWide = false,
+  onClose,
+}: {
+  agent: AgentSpec;
+  isWide?: boolean;
+  onClose: () => void;
+}) {
+  const label = shortAgentLabel(agent.name);
+  return (
+    <CardFrame label={`Selected agent: ${label}`} isWide={isWide}>
+      <div className="flex items-center gap-3">
+        <AgentThumb agentName={agent.name} size={40} />
+        <div className="min-w-0 flex-1">
+          <h2 className="truncate text-sm font-semibold text-white">{label}</h2>
+          <p className="mt-0.5 text-xs text-slate-300">No task in this session</p>
+        </div>
+        <IconButton label="Close agent card" onClick={onClose} className="self-start">
+          <X aria-hidden="true" className="h-4 w-4" />
+        </IconButton>
+      </div>
+      {agent.description && (
+        <p title={agent.description} className="mt-2 line-clamp-2 text-xs leading-4 text-slate-300">
+          {agent.description}
+        </p>
+      )}
+    </CardFrame>
+  );
+}
+
+/** Phones: full width. Otherwise stacked up to 480 px, or a strip that leaves room for the zoom control. */
+function CardFrame({
+  label,
+  isWide,
+  children,
+}: {
+  label: string;
+  isWide: boolean;
+  children: ReactNode;
+}) {
   return (
     <section
-      aria-label={`Selected task ${task.title}`}
-      className="pointer-events-auto w-[316px] max-w-[calc(100vw-2rem)] rounded-2xl border border-white/15 bg-[#121822]/88 p-4 shadow-popover backdrop-blur-md"
+      aria-label={label}
+      className={`w-full rounded-xl p-3 ${PANEL} ${isWide ? 'max-h-[132px]' : 'max-h-44'}`}
     >
-      <div className="flex items-start justify-between gap-2.5">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="relative h-11 w-11 shrink-0">
-            <img
-              src={renderAsset.src}
-              alt={renderAsset.alt}
-              className="h-11 w-11 rounded-xl border object-cover shadow-inner"
-              style={{ borderColor: `${accentHex}88` }}
-            />
-            <img
-              src={BOT_RENDER.src}
-              alt=""
-              aria-hidden="true"
-              className="absolute -bottom-1 -right-1 h-5 w-5 rounded-full border border-[#121822] object-cover shadow"
-            />
-          </div>
-          <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-white" title={task.title}>
-              {task.title}
-            </h2>
-            <p className="truncate text-[11px] text-slate-400">
-              {shortAgentLabel(task.agentName)} · {task.deliverables.length}{' '}
-              {task.deliverables.length === 1 ? 'file' : 'files'}
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close task popover"
-          className="rounded-lg p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      {/* Status pill + timer + round badge */}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${style.pillClass}`}
-        >
-          <span
-            className="h-1.5 w-1.5 rounded-full"
-            style={{ backgroundColor: style.dotHex }}
-          />
-          {style.label}
-        </span>
-
-        <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-          <Clock className="h-2.5 w-2.5 text-slate-400" />
-          {formatElapsedMs(task.elapsedMs)}
-        </span>
-
-        {task.round > 0 && (
-          <span className="rounded-full border border-orange-400/40 bg-orange-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-orange-200">
-            r{task.round}/2
-          </span>
-        )}
-
-        {task.escalated && (
-          <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/45 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
-            <AlertTriangle className="h-2.5 w-2.5" />
-            Escalated
-          </span>
-        )}
-      </div>
-
-      {/* Blocked question preview */}
-      {task.status === 'blocked' && task.blockedQuestion && (
-        <div className="mt-2.5 rounded-xl border border-amber-400/35 bg-amber-500/12 px-2.5 py-2 text-[11px] leading-snug text-amber-100">
-          <span className="mr-1 font-bold uppercase tracking-wider text-amber-300">Questions:</span>
-          {task.blockedQuestion}
-        </div>
-      )}
-
-      {/* Progress bar */}
-      <div className="mt-3">
-        <div className="mb-1 flex items-center justify-between text-[10px]">
-          <span className="uppercase tracking-wider text-slate-400">Progress</span>
-          <span className="font-mono font-medium text-emerald-300">{task.progress}%</span>
-        </div>
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-          <div
-            className={`h-full rounded-full transition-all duration-300 ${style.barClass}`}
-            style={{ width: `${Math.max(0, Math.min(100, task.progress))}%` }}
-          />
-        </div>
-      </div>
-
-      {/* Actions */}
-      <div className="mt-3.5 flex items-center gap-2">
-        <button
-          type="button"
-          onClick={onOpen}
-          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-3 py-2 text-xs font-semibold text-white shadow transition hover:bg-orange-400"
-        >
-          <ExternalLink className="h-3.5 w-3.5" />
-          Open
-        </button>
-        <button
-          type="button"
-          onClick={onFocus}
-          className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/15 bg-white/5 px-2.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/12 hover:text-white"
-        >
-          <Crosshair className="h-3.5 w-3.5" />
-          Focus
-        </button>
-        <button
-          type="button"
-          onClick={onArchive}
-          className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/15 bg-white/5 px-2.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/12 hover:text-white"
-          title={task.archived ? 'Unarchive task' : 'Archive task'}
-        >
-          <Archive className="h-3.5 w-3.5" />
-          {task.archived ? 'Restore' : 'Archive'}
-        </button>
-      </div>
+      {children}
     </section>
   );
 }

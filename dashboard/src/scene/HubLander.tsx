@@ -1,13 +1,10 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { Html } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { HEX_RADIUS } from './hexMath';
 import type { ColonyTextureSet } from './textures';
-import type { WorkflowPhase } from '../types/mission';
 
 interface HubLanderProps {
-  phase: WorkflowPhase;
   reducedMotion: boolean;
   isLoading: boolean;
   textures: ColonyTextureSet;
@@ -15,7 +12,6 @@ interface HubLanderProps {
 }
 
 export function HubLander({
-  phase,
   reducedMotion,
   isLoading,
   textures,
@@ -79,6 +75,7 @@ export function HubLander({
     <group
       position={[0, 0, 0]}
       onClick={(e) => {
+        if (e.delta > 4) return;
         e.stopPropagation();
         onSelect();
       }}
@@ -101,7 +98,7 @@ export function HubLander({
       {/* Warm dusty ochre circular landing pad matching chief-of-staff-lander.jpg */}
       <mesh geometry={padGeo} position={[0, 0.31, 0]} receiveShadow castShadow>
         <meshStandardMaterial
-          map={textures.ochreTerrain}
+          map={textures.basalt}
           color="#C98049"
           roughness={0.86}
           metalness={0.05}
@@ -246,19 +243,6 @@ export function HubLander({
           </mesh>
         </group>
       </group>
-
-      {/* Floating Hub Label — lifted well clear of the purple top dome */}
-      <Html
-        position={[0, 3.15, 0]}
-        center
-        distanceFactor={15}
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        <div className="whitespace-nowrap rounded-full border border-purple-400/50 bg-[#121822]/90 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-purple-100 shadow-lg backdrop-blur-sm">
-          <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-purple-400 align-middle" />
-          CHIEF OF STAFF · {phase.toUpperCase()}
-        </div>
-      </Html>
     </group>
   );
 }

@@ -99,14 +99,14 @@ export const STATUS_STYLES: Record<TaskStatus, StatusStyle> = {
   },
 };
 
-export const WORKFLOW_PHASES: ReadonlyArray<{ id: WorkflowPhase; label: string; short: string }> = [
-  { id: 'orient', label: 'Orient', short: 'Orient' },
-  { id: 'clarify', label: 'Clarify', short: 'Clarify' },
-  { id: 'plan', label: 'Plan', short: 'Plan' },
-  { id: 'delegate', label: 'Delegate', short: 'Delegate' },
-  { id: 'questions', label: 'Questions', short: 'Q&A' },
-  { id: 'verify', label: 'Verify', short: 'Verify' },
-  { id: 'close-out', label: 'Close-out', short: 'Close' },
+export const WORKFLOW_PHASES: ReadonlyArray<{ id: WorkflowPhase; label: string }> = [
+  { id: 'orient', label: 'Orient' },
+  { id: 'clarify', label: 'Clarify' },
+  { id: 'plan', label: 'Plan' },
+  { id: 'delegate', label: 'Delegate' },
+  { id: 'questions', label: 'Questions' },
+  { id: 'verify', label: 'Verify' },
+  { id: 'close-out', label: 'Close out' },
 ];
 
 export function formatElapsedMs(ms: number): string {
@@ -130,7 +130,15 @@ export function formatRelativeTime(iso: string | null): string {
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.floor(diffMin / 60);
-  return `${diffHr}h ago`;
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+/** Full local date and time, for tooltips on relative times. */
+export function formatExactTime(iso: string | null): string {
+  const date = new Date(iso ?? '');
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 }
 
 export function computeTaskCounts(tasks: ReadonlyArray<TaskNode>): {
@@ -163,17 +171,50 @@ export function computeTaskCounts(tasks: ReadonlyArray<TaskNode>): {
   return { working, blocked, verifying, done, queued };
 }
 
+/** True for work that is over, whether complete or only partly. */
+export function isFinished(task: Pick<TaskNode, 'status'>): boolean {
+  return task.status === 'done' || task.status === 'partial';
+}
+
+/** Reports often fill an empty QUESTIONS section with "None." That is not a question. */
+export function isRealQuestion(text: string | null | undefined): text is string {
+  const bare = (text ?? '').trim().toLowerCase().replace(/\.$/, '');
+  return bare !== '' && bare !== 'none' && bare !== 'n/a';
+}
+
+/** The one definition of "needs you", from section 1 of docs/ux/mission-control.md. */
+export function needsYou(task: Pick<TaskNode, 'status' | 'escalated' | 'archived'>): boolean {
+  return !task.archived && task.status !== 'done' && (task.status === 'blocked' || task.escalated);
+}
+
+/** Name parts whose capitals differ from "first letter up". */
+const AGENT_NAME_PARTS: Record<string, string> = {
+  ux: 'UX',
+  ai: 'AI',
+  ui: 'UI',
+  api: 'API',
+  qa: 'QA',
+  ios: 'iOS',
+  macos: 'macOS',
+  of: 'of',
+};
+
+/** "swift-macos-engineer" -> "Swift macOS Engineer". Used by the HUD and the colony labels. */
 export function shortAgentLabel(agentName: string): string {
   return agentName
     .split('-')
-    .map((part) => (part.length > 0 ? part[0]!.toUpperCase() + part.slice(1) : part))
+    .filter((part) => part.length > 0)
+    .map((part) => AGENT_NAME_PARTS[part.toLowerCase()] ?? part[0]!.toUpperCase() + part.slice(1))
     .join(' ');
 }
 
+/** Local wall-clock time, "14:05:09". */
 export function getShortClockTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '--:--:--';
-  return date.toISOString().slice(11, 19);
+  return [date.getHours(), date.getMinutes(), date.getSeconds()]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':');
 }
 
 export const COLONY_PALETTE = {

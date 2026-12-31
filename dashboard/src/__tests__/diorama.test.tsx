@@ -1,57 +1,72 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { Profiler } from 'react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getDemoScenario } from '../demo/scenarios';
-import { TopBar } from '../hud/TopBar';
 import { DioramaColonyView } from '../scene/DioramaColonyView';
+import type { MissionControlSnapshot } from '../types/mission';
+
+// Third frame: five tasks under way, with t2 (Data Architect) waiting on a question.
+const blockedSnapshot = getDemoScenario('demo-full-build').frames[2]!.snapshot;
+
+function renderDiorama(props: Partial<React.ComponentProps<typeof DioramaColonyView>> = {}) {
+  const handlers = { onSelectSector: vi.fn(), onResetSelection: vi.fn() };
+  const view = (extra: typeof props = {}) => (
+    <DioramaColonyView
+      snapshot={blockedSnapshot}
+      selectedTaskId={null}
+      focusNonce={0}
+      reducedMotion
+      {...handlers}
+      {...props}
+      {...extra}
+    />
+  );
+  const result = render(view());
+  const stage = result.container.querySelector<HTMLElement>('[style*="transform-origin"]')!;
+  return { ...handlers, ...result, stage, update: (extra: typeof props) => result.rerender(view(extra)) };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('DioramaColonyView', () => {
-  const fullScenario = getDemoScenario('demo-full-build');
-  const blockedSnapshot = fullScenario.frames[2]!.snapshot; // Parallel wave + t2 blocked beacon
-
-  it('renders transparent cutout PNGs for hub, all 8 specialists, and active worker bots', () => {
-    const onSelectSector = vi.fn();
-    const onResetSelection = vi.fn();
-
-    const { container } = render(
-      <DioramaColonyView
-        snapshot={blockedSnapshot}
-        selectedTaskId="t2"
-        focusNonce={0}
-        reducedMotion={true}
-        onSelectSector={onSelectSector}
-        onResetSelection={onResetSelection}
-      />,
-    );
-
-    const imgSrcs = Array.from(container.querySelectorAll('img')).map((img) =>
-      img.getAttribute('src'),
-    );
-
-    expect(imgSrcs).toContain('/renders/cutouts/chief-of-staff-lander.png');
-    expect(imgSrcs).toContain('/renders/cutouts/ux-designer.png');
-    expect(imgSrcs).toContain('/renders/cutouts/design-systems.png');
-    expect(imgSrcs).toContain('/renders/cutouts/systems-architect.png');
-    expect(imgSrcs).toContain('/renders/cutouts/data-architect.png');
-    expect(imgSrcs).toContain('/renders/cutouts/frontend-developer.png');
-    expect(imgSrcs).toContain('/renders/cutouts/swift-macos-engineer.png');
-    expect(imgSrcs).toContain('/renders/cutouts/voice-ai-engineer.png');
-    expect(imgSrcs).toContain('/renders/cutouts/privacy-engineer.png');
-    expect(imgSrcs).toContain('/renders/cutouts/agent-bot.png');
-
-    // Multiple active bots rendered concurrently (5 tasks in demo-full-build)
-    const botCount = imgSrcs.filter((s) => s === '/renders/cutouts/agent-bot.png').length;
-    expect(botCount).toBe(5);
-
-    // Blocked amber QUESTIONS beacon visible
-    expect(screen.getByText('? QUESTIONS')).toBeInTheDocument();
-
-    // Selecting a sector calls back cleanly with agentName & taskId
-    fireEvent.click(screen.getByRole('button', { name: /Data Architect sector/i }));
-    expect(onSelectSector).toHaveBeenCalledWith('data-architect', 't2');
+  it('draws the hub, all 8 specialists and a bot for each task', () => {
+    const { container } = renderDiorama();
+    const sources = Array.from(container.querySelectorAll('img'), (img) => img.getAttribute('src'));
+    for (const name of [
+      'chief-of-staff-lander',
+      'ux-designer',
+      'design-systems',
+      'systems-architect',
+      'data-architect',
+      'frontend-developer',
+      'swift-macos-engineer',
+      'voice-ai-engineer',
+      'privacy-engineer',
+    ]) {
+      expect(sources).toContain(`/renders/cutouts/${name}.webp`);
+    }
+    expect(sources.filter((src) => src === '/renders/cutouts/agent-bot.webp')).toHaveLength(5);
   });
 
-  it('supports zoom controls and custom agent glass-hex fallback cards', () => {
-    const customSnapshot = {
+  it('names each building and its status, and marks the one that needs an answer', () => {
+    const { onSelectSector, onResetSelection } = renderDiorama();
+    expect(screen.getByText('? QUESTIONS')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Data Architect sector, Blocked' }));
+    expect(onSelectSector).toHaveBeenCalledWith('data-architect', 't2');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice AI Engineer sector' }));
+    expect(onSelectSector).toHaveBeenLastCalledWith('voice-ai-engineer', null);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Chief of Staff hub/ }));
+    expect(onResetSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives a custom agent a building of its own', () => {
+    const snapshot: MissionControlSnapshot = {
       ...blockedSnapshot,
       agents: [
         ...blockedSnapshot.agents,
@@ -59,64 +74,89 @@ describe('DioramaColonyView', () => {
           name: 'qa-specialist',
           description: 'Custom test specialist',
           disallowedTools: [],
-          color: 'slate' as const,
-          tier: 'project' as const,
+          color: 'slate',
+          tier: 'project',
           isHub: false,
           sourcePath: '.claude/agents/qa-specialist.md',
           sectorIndex: 9,
         },
       ],
     };
+    const { container } = renderDiorama({ snapshot });
+    expect(container.querySelector('[data-agent="qa-specialist"] svg')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'QA Specialist sector' })).toBeInTheDocument();
+  });
 
-    render(
-      <DioramaColonyView
-        snapshot={customSnapshot}
-        selectedTaskId={null}
-        focusNonce={0}
-        reducedMotion={true}
-        onSelectSector={vi.fn()}
-        onResetSelection={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('Custom Sector')).toBeInTheDocument();
+  it('zooms with the buttons and resets', () => {
+    renderDiorama();
     expect(screen.getByText('100%')).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole('button', { name: 'Zoom in diorama' }));
     expect(screen.getByText('118%')).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole('button', { name: 'Reset diorama zoom' }));
     expect(screen.getByText('100%')).toBeInTheDocument();
   });
-});
 
-describe('TopBar Hybrid | Diorama | 3D toggle', () => {
-  it('switches cleanly between Hybrid, Diorama, and 3D modes', () => {
-    const onChangeViewMode = vi.fn();
-    render(
-      <TopBar
-        connectionState="demo"
-        repoName="Chief-of-Staff"
-        branch="main"
-        viewMode="hybrid"
-        onChangeViewMode={onChangeViewMode}
-        onResetView={vi.fn()}
-        onOpenGallery={vi.fn()}
-      />,
+  it('keeps the zoom control inside the free area', () => {
+    const { update } = renderDiorama({ viewInsets: { top: 68, right: 376, bottom: 0, left: 0 } });
+    const control = screen.getByRole('group', { name: 'Diorama zoom controls' });
+    expect(control.style.right).toBe('392px');
+    update({ viewInsets: { top: 68, right: 0, bottom: 0, left: 0 } });
+    expect(control.style.right).toBe('16px');
+  });
+
+  it('moves the view on focus and reset, but not when the snapshot updates', () => {
+    const { stage, update } = renderDiorama({ selectedTaskId: 't2' });
+    const overview = stage.style.transform;
+    expect(overview).toContain('scale(');
+
+    update({ snapshot: structuredClone(blockedSnapshot) });
+    expect(stage.style.transform).toBe(overview);
+
+    update({ focusNonce: 1 });
+    const focused = stage.style.transform;
+    expect(focused).not.toBe(overview);
+    update({ focusNonce: 1, snapshot: structuredClone(blockedSnapshot) });
+    expect(stage.style.transform).toBe(focused);
+
+    update({ focusNonce: 2, selectedTaskId: null });
+    expect(stage.style.transform).toBe(overview);
+  });
+
+  it('leaves a view the user has moved alone when the HUD opens a panel', () => {
+    const wide = { top: 68, right: 0, bottom: 0, left: 0 };
+    const { stage, update } = renderDiorama({ viewInsets: wide });
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in diorama' }));
+    const moved = stage.style.transform;
+    update({ viewInsets: { ...wide, right: 376 } });
+    expect(stage.style.transform).toBe(moved);
+  });
+
+  it('animates without rendering React again', () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    const onRender = vi.fn();
+    const { container } = render(
+      <Profiler id="diorama" onRender={onRender}>
+        <DioramaColonyView
+          snapshot={blockedSnapshot}
+          selectedTaskId={null}
+          focusNonce={0}
+          reducedMotion={false}
+          onSelectSector={vi.fn()}
+          onResetSelection={vi.fn()}
+        />
+      </Profiler>,
     );
+    const renders = onRender.mock.calls.length;
+    const bot = container.querySelector<HTMLElement>('[data-agent="ux-designer"][style*="translate3d"]')!;
+    const before = bot.style.transform;
 
-    const hybridBtn = screen.getByRole('button', { name: 'Hybrid' });
-    const dioramaBtn = screen.getByRole('button', { name: 'Diorama' });
-    const threeBtn = screen.getByRole('button', { name: '3D' });
-
-    expect(hybridBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(dioramaBtn).toHaveAttribute('aria-pressed', 'false');
-    expect(threeBtn).toHaveAttribute('aria-pressed', 'false');
-
-    fireEvent.click(dioramaBtn);
-    expect(onChangeViewMode).toHaveBeenCalledWith('diorama');
-
-    fireEvent.click(threeBtn);
-    expect(onChangeViewMode).toHaveBeenCalledWith('3d');
+    const start = performance.now();
+    act(() => {
+      for (let i = 1; i <= 30; i += 1) frames.pop()!(start + i * 16);
+    });
+    expect(bot.style.transform).not.toBe(before);
+    expect(onRender).toHaveBeenCalledTimes(renders);
   });
 });

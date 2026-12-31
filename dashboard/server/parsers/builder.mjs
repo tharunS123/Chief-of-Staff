@@ -1,10 +1,13 @@
 import path from 'node:path';
-import { redactPath, redactSnapshot } from '../redact.mjs';
+import { redactSnapshot } from '../redact.mjs';
 import { sortAndIndexAgents } from './frontmatter.mjs';
-import { unavailableGitSummary } from './git.mjs';
+import { alignedAnswers, createSessionDraft, isRunning, lastActivityMs, liveTaskTimes } from './ledger.mjs';
+import { describeProject } from './project.mjs';
 
 export const EVENT_BUFFER_SIZE = 100;
+const QUIET_AFTER_MS = 30 * 60 * 1000;
 
+/** Job size as the Chief of Staff defines it: by how many agents the job has used so far. */
 export function inferJobSize(tasks) {
   const count = Array.isArray(tasks) ? tasks.length : 0;
   if (count === 0) return 'question';
@@ -134,6 +137,19 @@ export function createEventRingBuffer(maxSize = EVENT_BUFFER_SIZE) {
   };
 }
 
+/** Says so when a "working" agent has gone quiet. The log can't tell a slow agent from one that died with its session. */
+function quietAgentWarnings(tasks, draft, nowMs) {
+  return tasks
+    .filter((task) => isRunning(task))
+    .map((task) => [task, nowMs - Math.max(Date.parse(task.updatedAt) || 0, Date.parse(draft.updatedAt) || 0)])
+    .filter(([, quietMs]) => quietMs > QUIET_AFTER_MS)
+    .map(([task, quietMs]) => {
+      const minutes = Math.round(quietMs / 60000);
+      const span = minutes < 120 ? `${minutes} minutes` : `${Math.round(minutes / 60)} hours`;
+      return `${task.agentName} (${task.id}) has logged nothing for ${span}. It may have stopped with its session.`;
+    });
+}
+
 /**
  * Builds a canonical, redacted MissionControlSnapshot for a live session draft.
  */
@@ -142,31 +158,24 @@ export function buildSnapshot({
   manifestAgents,
   gitSummary,
   watchedRepo,
+  watchedRoots = [path.resolve(watchedRepo)],
   homeDir,
   revision = 1,
   recentEvents = [],
   warnings = [],
+  nowMs = Date.now(),
 }) {
-  const repoName = path.basename(watchedRepo) || 'repo';
-  const repoPathRedacted = redactPath(watchedRepo, 240, { homeDir });
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+  const project = describeProject({ draft, watchedRoots, gitSummary, homeDir });
 
-  const tasks = (draft?.tasks || []).map((task) => {
-    const round = Math.max(0, Math.round(Number(task.round) || 0));
-    const escalated = Boolean(task.escalated);
-    const status = escalated && round >= 2 ? 'blocked' : task.status;
-    return {
-      ...task,
-      round,
-      escalated,
-      status,
-      progress: Math.max(0, Math.min(100, Math.round(Number(task.progress) || 0))),
-    };
-  });
+  const tasks = draft.tasks.map((task) => ({
+    ...task,
+    ...liveTaskTimes(draft, task),
+    status: task.escalated && task.round >= 2 ? 'blocked' : task.status,
+  }));
 
-  const agents = reconcileAgents(manifestAgents, draft?.extraAgents, tasks);
+  const agents = reconcileAgents(manifestAgents, draft.extraAgents, tasks);
   const counts = computeCounts(tasks);
-  const activeAgentCount = counts.working + counts.verifying;
 
   const rawSnapshot = {
     schemaVersion: '1.0',
@@ -175,25 +184,25 @@ export function buildSnapshot({
     generatedAt: nowIso,
     session: {
       id: draft.id,
-      label: draft.label || draft.id,
+      label: draft.label,
       source: draft.source,
-      repoName,
-      repoPathRedacted,
-      prompt: draft.prompt || '',
+      repoName: project.repoName,
+      repoPathRedacted: project.repoPathRedacted,
+      prompt: draft.prompt,
       jobSize: inferJobSize(tasks),
-      phase: draft.phase || 'orient',
-      startedAt: draft.startedAt || nowIso,
-      updatedAt: draft.updatedAt || nowIso,
-      clarifyingQuestions: draft.clarifyingQuestions || [],
-      clarifyingAnswers: draft.clarifyingAnswers || [],
-      activeAgentCount,
-      totalAgentRuns: Math.max(draft.totalAgentRuns || 0, tasks.length),
-      git: gitSummary || unavailableGitSummary(),
+      phase: draft.phase,
+      startedAt: draft.startedAt,
+      updatedAt: new Date(lastActivityMs(draft)).toISOString(),
+      clarifyingQuestions: draft.clarifyingQuestions,
+      clarifyingAnswers: alignedAnswers(draft),
+      activeAgentCount: counts.working + counts.verifying,
+      totalAgentRuns: draft.totalAgentRuns,
+      git: project.git,
     },
     agents,
     tasks,
     recentEvents: recentEvents.slice(-EVENT_BUFFER_SIZE),
-    warnings: Array.from(new Set([...(warnings || []), ...(draft?.warnings || [])])).slice(0, 50),
+    warnings: Array.from(new Set([...warnings, ...draft.warnings, ...quietAgentWarnings(tasks, draft, nowMs)])).slice(0, 50),
     counts,
   };
 
@@ -203,40 +212,13 @@ export function buildSnapshot({
 /**
  * Builds an idle repo-roster snapshot when zero transcript sessions exist.
  */
-export function buildIdleSnapshot({
-  manifestAgents,
-  gitSummary,
-  watchedRepo,
-  homeDir,
-  revision = 1,
-  warnings = [],
-}) {
-  const nowIso = new Date().toISOString();
-  const repoName = path.basename(watchedRepo) || 'repo';
-  const idleDraft = {
+export function buildIdleSnapshot({ watchedRepo, ...rest }) {
+  const root = path.resolve(watchedRepo);
+  const draft = createSessionDraft({
     id: 'idle-roster',
-    label: `${repoName} (Idle Roster)`,
     source: 'antigravity',
-    prompt: '',
-    phase: 'orient',
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    clarifyingQuestions: [],
-    clarifyingAnswers: [],
-    totalAgentRuns: 0,
-    tasks: [],
-    extraAgents: new Map(),
-    warnings: [],
-  };
-
-  return buildSnapshot({
-    draft: idleDraft,
-    manifestAgents,
-    gitSummary,
-    watchedRepo,
-    homeDir,
-    revision,
-    recentEvents: [],
-    warnings,
+    label: `${path.basename(root) || 'repo'} (Idle Roster)`,
+    project: { root },
   });
+  return buildSnapshot({ draft, watchedRepo, ...rest, recentEvents: [] });
 }

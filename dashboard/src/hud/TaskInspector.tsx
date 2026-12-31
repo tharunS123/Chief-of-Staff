@@ -1,377 +1,298 @@
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Circle,
-  Clock,
-  FileCode2,
-  HelpCircle,
-  MessageSquare,
-  X,
-  XCircle,
-} from 'lucide-react';
-import { ESCALATION_RULE_EXAMPLE } from '../demo/scenarios';
+import type { ReactNode } from 'react';
+import { ArrowLeft, CheckCircle2, Circle, CircleDot, XCircle } from 'lucide-react';
 import {
   formatElapsedMs,
-  getAgentAccentHex,
+  formatExactTime,
   getShortClockTime,
+  isRealQuestion,
+  needsYou,
   shortAgentLabel,
-  STATUS_STYLES,
 } from '../lib/palette';
-import { BOT_RENDER, getAgentRender } from '../lib/renders';
-import type { AgentSpec, MissionEvent, RunSession, TaskNode } from '../types/mission';
+import type {
+  BriefSpec,
+  DoneWhenCheck,
+  MissionEvent,
+  ReportBack,
+  RunSession,
+  TaskNode,
+} from '../types/mission';
+import { getQuestionText, getWhereToAnswer } from './missionStatus';
+import {
+  AgentThumb,
+  QUIET_BUTTON,
+  RelativeTime,
+  ROUND_TOOLTIP,
+  SECTION_HEADING,
+  StatusWord,
+  TaskBadges,
+} from './ui';
 
 interface TaskInspectorProps {
   task: TaskNode;
-  agent: AgentSpec | null;
   session: RunSession;
   recentEvents: ReadonlyArray<MissionEvent>;
   onClose: () => void;
 }
 
-export function TaskInspector({
-  task,
-  agent,
-  session,
-  recentEvents,
-  onClose,
-}: TaskInspectorProps) {
-  const accentHex = agent ? getAgentAccentHex(agent) : '#94A3B8';
-  const style = STATUS_STYLES[task.status];
-  const renderAsset = getAgentRender(task.agentName);
-  const taskEvents = recentEvents.filter((e) => e.taskId === task.id || e.kind === 'phase_changed').slice(-8);
+/** Details of one task. Takes the place of the sidebar's task list while open. */
+export function TaskInspector({ task, session, recentEvents, onClose }: TaskInspectorProps) {
+  const agentLabel = shortAgentLabel(task.agentName);
+  const events = recentEvents
+    .filter((event) => event.taskId === task.id || event.kind === 'phase_changed')
+    .slice(-8);
+  const failedChecks = task.brief.doneWhen.filter((check) => check.state === 'fail');
 
   return (
-    <aside
-      role="dialog"
-      aria-modal="false"
-      aria-label={`Inspector for ${task.title}`}
-      className="pointer-events-auto fixed bottom-4 left-4 top-20 z-30 flex w-[420px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#101620]/94 shadow-glass backdrop-blur-xl"
-    >
-      {/* Hero Render Header */}
-      <div className="relative h-36 w-full shrink-0 overflow-hidden border-b border-white/10 bg-[#181e28]">
-        <img
-          src={renderAsset.src}
-          alt={renderAsset.alt}
-          className="h-full w-full object-cover"
-        />
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#101620] via-[#101620]/55 to-transparent" />
+    <section aria-labelledby="details-heading" className="space-y-4 p-3.5 text-[13px] text-slate-200">
+      <button type="button" onClick={onClose} className={`${QUIET_BUTTON} h-8 px-3 text-xs`}>
+        <ArrowLeft aria-hidden="true" className="h-3.5 w-3.5" />
+        Back to tasks
+      </button>
 
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close inspector drawer"
-          className="absolute right-3 top-3 rounded-lg border border-white/15 bg-[#0d1117]/75 p-1.5 text-slate-200 backdrop-blur-md transition hover:bg-white/15 hover:text-white"
-        >
-          <X className="h-4 w-4" />
-        </button>
-
-        <div className="absolute left-3 top-3 flex items-center gap-1.5">
-          <span
-            className="inline-flex items-center gap-1.5 rounded-full border bg-[#0d1117]/75 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md"
-            style={{ borderColor: `${accentHex}88` }}
+      <div className="flex gap-3">
+        <AgentThumb agentName={task.agentName} size={48} />
+        <div className="min-w-0">
+          <h3
+            id="details-heading"
+            tabIndex={-1}
+            data-focus-id="details-heading"
+            className="text-sm font-semibold leading-snug text-white"
           >
-            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: accentHex }} />
-            {shortAgentLabel(task.agentName)}
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-[#0d1117]/75 py-0.5 pl-0.5 pr-2 text-[10px] text-slate-200 backdrop-blur-md">
-            <img
-              src={BOT_RENDER.src}
-              alt=""
-              aria-hidden="true"
-              className="h-4 w-4 rounded-full object-cover"
-            />
-            <span className="font-mono">{task.agentId}</span>
-          </span>
-        </div>
-
-        <div className="absolute inset-x-4 bottom-3">
-          <h2 className="text-sm font-semibold leading-snug text-white drop-shadow">
             {task.title}
-          </h2>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm ${style.pillClass}`}>
-              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: style.dotHex }} />
-              {style.label}
-            </span>
-            <span className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-[#0d1117]/65 px-2 py-0.5 font-mono text-[10px] text-slate-200 backdrop-blur-sm">
-              <Clock className="h-2.5 w-2.5" />
-              {formatElapsedMs(task.elapsedMs)}
-            </span>
-            <span className="rounded-full border border-white/15 bg-[#0d1117]/65 px-2 py-0.5 font-mono text-[10px] text-slate-200 backdrop-blur-sm">
-              round {task.round}/2
-            </span>
-            {task.escalated && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/50 bg-rose-500/25 px-2 py-0.5 text-[10px] font-semibold text-rose-100 backdrop-blur-sm">
-                <AlertTriangle className="h-2.5 w-2.5" />
-                Escalated
-              </span>
+          </h3>
+          <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-slate-300">
+            <StatusWord status={task.status} />
+            <span aria-hidden="true">·</span>
+            {agentLabel}
+            {task.elapsedMs > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{formatElapsedMs(task.elapsedMs)}</span>
+              </>
             )}
-          </div>
+            <TaskBadges task={task} />
+          </p>
         </div>
       </div>
 
-      {/* Scrollable Body */}
-      <div className="colony-scroll flex-1 space-y-5 overflow-y-auto p-4 text-xs">
-        {/* Blocked Question Callout */}
-        {task.status === 'blocked' && task.blockedQuestion && (
-          <div className="rounded-xl border border-amber-400/40 bg-amber-500/15 p-3">
-            <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-amber-300">
-              <HelpCircle className="h-3.5 w-3.5" />
-              Active Blocker (QUESTIONS)
-            </div>
-            <p className="mt-1.5 leading-relaxed text-amber-100">{task.blockedQuestion}</p>
-          </div>
-        )}
+      {needsYou(task) && (
+        <div className="rounded-xl border border-amber-400/50 bg-amber-500/10 p-3">
+          <h4 className="text-xs font-semibold text-amber-200">Why {agentLabel} needs you</h4>
+          <p className="mt-1 break-words font-medium leading-relaxed text-amber-50">
+            {getQuestionText(task)}
+          </p>
+          <p className="mt-2 text-xs text-slate-300">{getWhereToAnswer(session.source)}</p>
+        </div>
+      )}
 
-        {/* Escalation policy indicator */}
-        {(task.round > 0 || task.escalated) && (
-          <div className="rounded-xl border border-orange-400/30 bg-orange-500/10 p-3 text-[11px] text-orange-100">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-orange-200">Send-Back Round {task.round} / 2</span>
-              <span className="font-mono text-[10px] text-orange-300">
-                same agentId: {task.agentId}
-              </span>
-            </div>
-            <p className="mt-1 leading-relaxed text-orange-100/80">
-              {ESCALATION_RULE_EXAMPLE.reason}
+      {task.round > 0 && (
+        <div className="rounded-xl border border-orange-400/40 bg-orange-500/10 p-3">
+          <h4 className="text-xs font-semibold text-orange-200">
+            Sent back: round {task.round}
+            {/* Follow-ups can take a live task past the usual limit. */}
+            {task.round <= 2 && ' of 2'}
+          </h4>
+          {failedChecks.map((check) => (
+            <p key={check.id} className="mt-1 break-words leading-relaxed">
+              {check.evidence || check.label}
             </p>
-          </div>
-        )}
+          ))}
+          <p className="mt-1 text-xs text-slate-300">{ROUND_TOOLTIP}</p>
+        </div>
+      )}
 
-        {/* Structured Brief */}
-        <section className="space-y-3">
-          <h3 className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">
-            Structured Brief
-          </h3>
+      <Brief brief={task.brief} isWatched={session.source !== 'demo'} />
+      <Report report={task.reportBack} agentLabel={agentLabel} />
+      <Clarifications session={session} />
 
-          <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-purple-300">
-              GOAL
-            </div>
-            <p className="mt-1 leading-relaxed text-slate-200">{task.brief.goal}</p>
-          </div>
-
-          {task.brief.context.length > 0 && (
-            <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
-                CONTEXT
-              </div>
-              <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-300">
-                {task.brief.context.map((item, idx) => (
-                  <li key={idx} className="leading-relaxed">
-                    {item}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {task.brief.create.length > 0 && (
-            <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
-                CREATE
-              </div>
-              <ul className="mt-1.5 space-y-1">
-                {task.brief.create.map((path) => (
-                  <li
-                    key={path}
-                    className="flex items-center gap-1.5 font-mono text-[11px] text-cyan-200"
-                  >
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                    <span className="truncate">{path}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {/* DONE WHEN Checklist */}
-          <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                DONE WHEN
-              </span>
-              <span className="font-mono text-[10px] text-slate-400">
-                {task.brief.doneWhen.filter((c) => c.state === 'pass').length}/
-                {task.brief.doneWhen.length} pass
-              </span>
-            </div>
-            {task.brief.doneWhen.length === 0 ? (
-              <p className="mt-1.5 text-[11px] text-slate-400">No explicit checklist items parsed.</p>
-            ) : (
-              <ul className="mt-2 space-y-2">
-                {task.brief.doneWhen.map((check) => (
-                  <li key={check.id} className="flex items-start gap-2">
-                    {check.state === 'pass' ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                    ) : check.state === 'fail' ? (
-                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-                    ) : (
-                      <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
-                    )}
-                    <div className="min-w-0">
-                      <p
-                        className={`leading-snug ${
-                          check.state === 'fail' ? 'text-rose-200' : 'text-slate-200'
-                        }`}
-                      >
-                        {check.label}
-                      </p>
-                      {check.evidence && (
-                        <p className="mt-0.5 text-[11px] text-slate-400">{check.evidence}</p>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 gap-2 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-            <div>
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
-                CONSTRAINTS
-              </div>
-              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-300">
-                {task.brief.constraints.map((c, idx) => (
-                  <li key={idx}>{c}</li>
-                ))}
-              </ul>
-            </div>
-            <div className="border-t border-white/10 pt-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                IF BLOCKED
-              </div>
-              <p className="mt-1 text-slate-300">{task.brief.ifBlocked}</p>
-            </div>
-          </div>
-        </section>
-
-        {/* REPORT BACK */}
-        <section className="space-y-2.5">
-          <h3 className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">
-            Report Back
-          </h3>
-          {!task.reportBack ? (
-            <div className="rounded-xl border border-dashed border-white/15 bg-white/[0.02] p-3 text-[11px] text-slate-400">
-              Awaiting specialist <code className="font-mono text-slate-300">REPORT BACK</code>.
-            </div>
-          ) : (
-            <div className="space-y-2 rounded-xl border border-white/12 bg-white/[0.04] p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
-                  STATUS
-                </span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-                    task.reportBack.status === 'done'
-                      ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
-                      : task.reportBack.status === 'blocked'
-                        ? 'border-amber-400/40 bg-amber-500/20 text-amber-200'
-                        : 'border-yellow-400/40 bg-yellow-500/20 text-yellow-200'
-                  }`}
+      {events.length > 0 && (
+        <Block title="Recent activity">
+          <ul className="space-y-1.5">
+            {events.map((event) => (
+              <li key={event.seq} className="flex gap-2">
+                <time
+                  dateTime={event.timestamp}
+                  title={formatExactTime(event.timestamp)}
+                  className="shrink-0 pt-px font-mono text-[11px] text-slate-400"
                 >
-                  {task.reportBack.status}
-                </span>
-              </div>
+                  {getShortClockTime(event.timestamp)}
+                </time>
+                <span className="min-w-0 break-words leading-snug">{event.summary}</span>
+              </li>
+            ))}
+          </ul>
+        </Block>
+      )}
 
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  CREATED / CHANGED
-                </div>
-                <p className="mt-0.5 font-mono text-[11px] text-cyan-200">
-                  {task.reportBack.createdOrChanged.length > 0
-                    ? task.reportBack.createdOrChanged.join(', ')
-                    : 'None'}
-                </p>
-              </div>
-
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  HOW TO VERIFY
-                </div>
-                <p className="mt-0.5 leading-relaxed text-slate-200">
-                  {task.reportBack.howToVerify}
-                </p>
-              </div>
-
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  ASSUMPTIONS
-                </div>
-                <p className="mt-0.5 text-slate-300">
-                  {task.reportBack.assumptions.length > 0
-                    ? task.reportBack.assumptions.join(' · ')
-                    : 'None'}
-                </p>
-              </div>
-
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  QUESTIONS
-                </div>
-                <p className="mt-0.5 text-slate-300">
-                  {task.reportBack.questions.length > 0
-                    ? task.reportBack.questions.join(' · ')
-                    : 'None'}
-                </p>
-              </div>
-
-              <div>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  PROPOSED DELETIONS
-                </div>
-                <p className="mt-0.5 text-slate-300">
-                  {task.reportBack.proposedDeletions.length > 0
-                    ? task.reportBack.proposedDeletions.join(', ')
-                    : 'None'}
-                </p>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Clarifying Q&A */}
-        {session.clarifyingQuestions.length > 0 && (
-          <section className="space-y-2">
-            <h3 className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">
-              <MessageSquare className="h-3 w-3" />
-              Clarifying Q&A
-            </h3>
-            <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-              {session.clarifyingQuestions.map((q, idx) => (
-                <div key={idx} className="space-y-0.5 border-b border-white/5 pb-2 last:border-b-0 last:pb-0">
-                  <p className="text-[11px] font-medium text-slate-200">Q{idx + 1}: {q}</p>
-                  {session.clarifyingAnswers[idx] && (
-                    <p className="text-[11px] text-emerald-200/90">
-                      A: {session.clarifyingAnswers[idx]}
-                    </p>
-                  )}
-                </div>
-              ))}
-            </div>
-          </section>
+      <p className="text-xs text-slate-400">
+        Agent ID <span className="break-all font-mono text-slate-300">{task.agentId}</span>
+        {session.source !== 'demo' && (
+          <>
+            {' · '}Last update <RelativeTime iso={task.updatedAt} />
+          </>
         )}
+      </p>
+    </section>
+  );
+}
 
-        {/* Recent Event Log */}
-        {taskEvents.length > 0 && (
-          <section className="space-y-2">
-            <h3 className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">
-              Event Trace
-            </h3>
-            <ul className="space-y-1.5 rounded-xl border border-white/10 bg-[#0d1117]/70 p-2.5">
-              {taskEvents.map((ev) => (
-                <li key={ev.seq} className="flex items-start gap-2 text-[11px]">
-                  <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                    {getShortClockTime(ev.timestamp)}
-                  </span>
-                  <span className="leading-snug text-slate-300">{ev.summary}</span>
-                </li>
+function Block({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section>
+      <h4 className={SECTION_HEADING}>{title}</h4>
+      <div className="mt-1.5 space-y-3 rounded-xl border border-hud-line bg-hud-sunken p-3">
+        {children}
+      </div>
+    </section>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div>
+      <h5 className="text-xs font-medium text-slate-400">{label}</h5>
+      <div className="mt-0.5 break-words leading-relaxed">{children}</div>
+    </div>
+  );
+}
+
+/** Lists are left out when empty, including the "None" agents write to fill a section. */
+function ListField({
+  label,
+  items,
+  isPaths = false,
+}: {
+  label: string;
+  items: ReadonlyArray<string>;
+  isPaths?: boolean;
+}) {
+  const real = items.filter(isRealQuestion);
+  if (real.length === 0) return null;
+  return (
+    <Field label={label}>
+      <ul className={isPaths ? 'space-y-1 font-mono text-xs text-cyan-200' : 'list-disc space-y-1 pl-4'}>
+        {real.map((item, index) => (
+          <li key={index} className={isPaths ? 'break-all' : undefined}>
+            {item}
+          </li>
+        ))}
+      </ul>
+    </Field>
+  );
+}
+
+/** The watcher only reads logs, so a check that passed in Live is the agent's word for it. */
+function Brief({ brief, isWatched }: { brief: BriefSpec; isWatched: boolean }) {
+  const checks = brief.doneWhen;
+  const passed = checks.filter((check) => check.state === 'pass').length;
+  const count = `${passed} of ${checks.length}${isWatched ? ' reported done' : ''}`;
+  const firstEvidence = checks[0]?.evidence;
+  const sharedEvidence =
+    checks.length > 1 && checks.every((check) => check.evidence === firstEvidence)
+      ? firstEvidence
+      : undefined;
+  return (
+    <Block title="Brief">
+      {brief.goal && <Field label="Goal">{brief.goal}</Field>}
+      <ListField label="Context" items={brief.context} />
+      <ListField label="Files to create" items={brief.create} isPaths />
+      <Field label={checks.length > 0 ? `Done when (${count})` : 'Done when'}>
+        {checks.length === 0 ? (
+          <p className="text-slate-300">This brief has no checklist.</p>
+        ) : (
+          <>
+            <ul className="space-y-1.5">
+              {checks.map((check) => (
+                <Check
+                  key={check.id}
+                  check={check}
+                  look={isWatched && check.state === 'pass' ? REPORTED_LOOK : CHECK_LOOKS[check.state]}
+                  evidence={sharedEvidence ? undefined : check.evidence}
+                />
               ))}
             </ul>
-          </section>
+            {sharedEvidence && <p className="mt-1.5 text-xs text-slate-400">{sharedEvidence}</p>}
+          </>
         )}
+      </Field>
+      <ListField label="Constraints" items={brief.constraints} />
+      {brief.ifBlocked && <Field label="If blocked">{brief.ifBlocked}</Field>}
+    </Block>
+  );
+}
+
+interface CheckLook {
+  Icon: typeof Circle;
+  name: string;
+  color: string;
+}
+
+const CHECK_LOOKS: Record<DoneWhenCheck['state'], CheckLook> = {
+  pass: { Icon: CheckCircle2, name: 'Passed', color: 'text-emerald-400' },
+  fail: { Icon: XCircle, name: 'Failed', color: 'text-rose-400' },
+  pending: { Icon: Circle, name: 'Not checked yet', color: 'text-slate-400' },
+};
+const REPORTED_LOOK: CheckLook = { Icon: CircleDot, name: 'Reported done', color: 'text-slate-300' };
+
+function Check({
+  check,
+  look: { Icon, name, color },
+  evidence,
+}: {
+  check: DoneWhenCheck;
+  look: CheckLook;
+  evidence: string | undefined;
+}) {
+  return (
+    <li className="flex items-start gap-2">
+      <Icon role="img" aria-label={name} className={`mt-1 h-3.5 w-3.5 shrink-0 ${color}`} />
+      <div className="min-w-0">
+        <p className="leading-snug">{check.label}</p>
+        {evidence && <p className="mt-0.5 text-xs text-slate-400">{evidence}</p>}
       </div>
-    </aside>
+    </li>
+  );
+}
+
+const REPORT_STATUS: Record<ReportBack['status'], string> = {
+  done: 'Done',
+  partial: 'Partial',
+  blocked: 'Blocked',
+};
+
+function Report({ report, agentLabel }: { report: ReportBack | null; agentLabel: string }) {
+  return (
+    <Block title="Report">
+      {report === null ? (
+        <p className="text-slate-300">No report yet. It appears when {agentLabel} finishes.</p>
+      ) : (
+        <>
+          <Field label="Status">{REPORT_STATUS[report.status]}</Field>
+          <ListField label="Created or changed" items={report.createdOrChanged} isPaths />
+          {report.howToVerify && <Field label="How to verify">{report.howToVerify}</Field>}
+          <ListField label="Assumptions" items={report.assumptions} />
+          <ListField label="Questions" items={report.questions} />
+          <ListField label="Proposed deletions" items={report.proposedDeletions} isPaths />
+        </>
+      )}
+    </Block>
+  );
+}
+
+function Clarifications({ session }: { session: RunSession }) {
+  if (session.clarifyingQuestions.length === 0) return null;
+  return (
+    <Block title="Questions answered up front">
+      <dl className="space-y-2">
+        {session.clarifyingQuestions.map((question, index) => (
+          <div key={index}>
+            <dt className="font-medium text-slate-100">{question}</dt>
+            {session.clarifyingAnswers[index] && (
+              <dd className="mt-0.5 text-slate-300">{session.clarifyingAnswers[index]}</dd>
+            )}
+          </div>
+        ))}
+      </dl>
+    </Block>
   );
 }

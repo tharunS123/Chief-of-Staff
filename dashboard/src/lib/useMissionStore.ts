@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
+  BUNDLED_AGENTS,
   DEMO_SCENARIOS,
   getDemoScenario,
   type DemoScenario,
@@ -10,9 +11,11 @@ import {
   fetchSessions,
   fetchSnapshot,
   getReconnectDelayMs,
+  isValidEvent,
+  isValidSnapshot,
   MissionApiError,
 } from './api';
-import { computeTaskCounts } from './palette';
+import { computeTaskCounts, isFinished, isRealQuestion } from './palette';
 import type {
   HealthResponse,
   MissionControlSnapshot,
@@ -24,6 +27,17 @@ import type {
 
 export type ReplaySpeed = 1 | 2 | 4;
 export type ConnectionState = 'demo' | 'loading' | 'live' | 'offline' | 'error';
+export type SessionsStatus = 'idle' | 'loading' | 'error';
+
+/** What went wrong with the live connection. The HUD owns the wording. */
+export type LiveIssue =
+  | { kind: 'unreachable' }
+  | { kind: 'watcher-error'; code: string }
+  | { kind: 'session-gone' }
+  | { kind: 'unreadable-update' };
+
+/** How often to look for a first session while Live has nothing to watch. */
+const FIRST_SESSION_POLL_MS = 5_000;
 
 export interface LiveReducerState {
   snapshot: MissionControlSnapshot | null;
@@ -124,13 +138,12 @@ export function applyMissionEvent(
 export interface MissionStore {
   mode: ModeSource;
   connectionState: ConnectionState;
-  isInitialLoading: boolean;
-  errorMessage: string | null;
-  lastUpdatedAt: string | null;
-  offlineSince: string | null;
+  /** False in Live until a snapshot arrives. Demo always has data. */
+  hasData: boolean;
+  issue: LiveIssue | null;
   watcherHealth: HealthResponse | null;
-  watcherOffline: boolean;
   sessions: ReadonlyArray<SessionSummary>;
+  sessionsStatus: SessionsStatus;
   selectedSessionId: string | null;
 
   scenarios: ReadonlyArray<DemoScenario>;
@@ -144,347 +157,411 @@ export interface MissionStore {
   snapshot: MissionControlSnapshot;
   selectedTaskId: string | null;
   selectedTask: TaskNode | null;
+  /** An agent picked in the colony that has no task in this session. */
+  selectedAgentName: string | null;
   inspectorOpen: boolean;
-  archivedTaskIds: ReadonlySet<string>;
   showArchived: boolean;
   focusNonce: number;
 
   setMode: (mode: ModeSource) => void;
   selectScenario: (scenarioId: string) => void;
   selectSession: (sessionId: string) => void;
+  refreshSessions: () => Promise<void>;
   setFrameIndex: (index: number) => void;
   togglePlay: () => void;
   setReplaySpeed: (speed: ReplaySpeed) => void;
   restartReplay: () => void;
-  selectTask: (taskId: string | null, opts?: { focus?: boolean; openInspector?: boolean }) => void;
-  openInspector: () => void;
+  selectTask: (taskId: string, opts?: { focus?: boolean; openInspector?: boolean }) => void;
+  selectAgent: (agentName: string) => void;
   closeInspector: () => void;
   toggleArchiveTask: (taskId: string) => void;
   toggleShowArchived: () => void;
-  dismissError: () => void;
+  dismissIssue: () => void;
   retryLive: () => void;
   resetView: () => void;
 }
 
 export interface MissionStoreState {
   live: LiveReducerState;
-  errorMessage: string | null;
-  connectionState: ConnectionState;
-  offlineSince: string | null;
+  connectionState: Exclude<ConnectionState, 'demo'>;
+  issue: LiveIssue | null;
+  /** The issue the user closed. Background retries must not bring the same one back. */
+  dismissed: LiveIssue | null;
 }
 
-type LiveAction =
+export type LiveAction =
   | { type: 'LOADING' }
   | { type: 'SNAPSHOT'; snapshot: MissionControlSnapshot }
   | { type: 'DELTA'; event: MissionEvent }
-  | { type: 'OFFLINE'; message?: string }
-  | { type: 'ERROR'; message: string }
-  | { type: 'CLEAR_ERROR' };
+  | { type: 'UNREADABLE' }
+  | { type: 'FAILED'; issue: LiveIssue }
+  | { type: 'DISMISS' }
+  | { type: 'RESET' };
 
-function liveReducer(state: MissionStoreState, action: LiveAction): MissionStoreState {
+const INITIAL_LIVE_STATE: MissionStoreState = {
+  live: { snapshot: null, lastSeq: 0 },
+  connectionState: 'loading',
+  issue: null,
+  dismissed: null,
+};
+
+function isSameIssue(a: LiveIssue | null, b: LiveIssue): boolean {
+  if (a === null || a.kind !== b.kind) return false;
+  return a.kind !== 'watcher-error' || b.kind !== 'watcher-error' || a.code === b.code;
+}
+
+function getLastSeq(snapshot: MissionControlSnapshot): number {
+  return snapshot.recentEvents.reduce((max, ev) => Math.max(max, ev.seq), 0);
+}
+
+export function liveReducer(state: MissionStoreState, action: LiveAction): MissionStoreState {
   switch (action.type) {
     case 'LOADING':
-      return { ...state, connectionState: 'loading', errorMessage: null };
-    case 'SNAPSHOT': {
-      const lastSeq = action.snapshot.recentEvents.reduce((max, ev) => Math.max(max, ev.seq), 0);
+      return { ...state, connectionState: 'loading', issue: null, dismissed: null };
+    case 'SNAPSHOT':
       return {
-        live: { snapshot: action.snapshot, lastSeq },
-        errorMessage: null,
+        live: { snapshot: action.snapshot, lastSeq: getLastSeq(action.snapshot) },
         connectionState: 'live',
-        offlineSince: null,
+        issue: null,
+        dismissed: null,
       };
-    }
     case 'DELTA':
       return {
-        ...state,
         live: applyMissionEvent(state.live, action.event),
         connectionState: 'live',
-        offlineSince: null,
+        issue: null,
+        dismissed: null,
       };
-    case 'OFFLINE':
+    case 'UNREADABLE':
+      // The connection is fine, so the pill keeps saying Live.
+      return { ...state, issue: { kind: 'unreadable-update' } };
+    case 'FAILED':
       return {
         ...state,
-        connectionState: 'offline',
-        offlineSince: state.offlineSince ?? new Date().toISOString(),
-        errorMessage: action.message ?? null,
+        connectionState: action.issue.kind === 'unreachable' ? 'offline' : 'error',
+        issue: isSameIssue(state.dismissed, action.issue) ? null : action.issue,
       };
-    case 'ERROR':
-      return {
-        ...state,
-        connectionState: state.live.snapshot ? 'offline' : 'error',
-        errorMessage: action.message,
-      };
-    case 'CLEAR_ERROR':
-      return { ...state, errorMessage: null };
+    case 'DISMISS':
+      return { ...state, issue: null, dismissed: state.issue };
+    case 'RESET':
+      return INITIAL_LIVE_STATE;
     default:
       return state;
   }
 }
 
+export function toLiveIssue(err: unknown): LiveIssue {
+  if (!(err instanceof MissionApiError)) return { kind: 'unreachable' };
+  if (err.isUnreachable) return { kind: 'unreachable' };
+  if (err.code === 'NOT_FOUND' || err.code === 'INVALID_SESSION_ID') return { kind: 'session-gone' };
+  return { kind: 'watcher-error', code: err.code };
+}
+
+function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+/** Shown in Live until the first snapshot arrives: the agent roster, and nothing that looks like work. */
+export const EMPTY_LIVE_SNAPSHOT: MissionControlSnapshot = {
+  schemaVersion: '1.0',
+  mode: 'live',
+  revision: 0,
+  generatedAt: '',
+  session: {
+    id: '',
+    label: '',
+    source: 'claude',
+    repoName: '',
+    repoPathRedacted: '',
+    prompt: '',
+    jobSize: 'question',
+    phase: 'orient',
+    startedAt: '',
+    updatedAt: '',
+    clarifyingQuestions: [],
+    clarifyingAnswers: [],
+    activeAgentCount: 0,
+    totalAgentRuns: 0,
+    git: { branch: null, statusShort: [], recentCommits: [], available: false },
+  },
+  agents: BUNDLED_AGENTS.map((agent) => ({ ...agent })),
+  tasks: [],
+  recentEvents: [],
+  warnings: [],
+  counts: { working: 0, blocked: 0, verifying: 0, done: 0, queued: 0 },
+};
+
+/** Archiving is per session: task ids like "t1" repeat in every one. */
+function archiveKey(sessionId: string, taskId: string): string {
+  return `${sessionId}:${taskId}`;
+}
+
+/**
+ * Applies the user's archive choices, and two rules that hold whatever the source says:
+ * only finished tasks can be archived, and a finished report whose question is "None." is not blocked.
+ */
+export function presentTasks(
+  tasks: ReadonlyArray<TaskNode>,
+  sessionId: string,
+  archivedKeys: ReadonlySet<string>,
+): TaskNode[] {
+  return tasks.map((task) => {
+    const reported = task.reportBack?.status;
+    const isMisread =
+      task.status === 'blocked' &&
+      Boolean(task.blockedQuestion) &&
+      !isRealQuestion(task.blockedQuestion) &&
+      (reported === 'done' || reported === 'partial');
+    const status = isMisread ? reported : task.status;
+    const archived =
+      (task.archived || archivedKeys.has(archiveKey(sessionId, task.id))) && isFinished({ status });
+    return status === task.status && archived === task.archived
+      ? task
+      : { ...task, status, archived };
+  });
+}
+
 export function useMissionStore(): MissionStore {
   const [mode, setModeState] = useState<ModeSource>('demo');
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>('demo-full-build');
-  const [frameIndex, setFrameIndexState] = useState<number>(2); // Opens on the iconic parallel wave + amber QUESTIONS beacon!
+  // Step 3: work in parallel, with one task waiting for an answer.
+  const [frameIndex, setFrameIndexState] = useState<number>(2);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [replaySpeed, setReplaySpeed] = useState<ReplaySpeed>(1);
 
-  const [isInitialLoading, setIsInitialLoading] = useState<boolean>(true);
   const [watcherHealth, setWatcherHealth] = useState<HealthResponse | null>(null);
-  const [watcherOffline, setWatcherOffline] = useState<boolean>(false);
   const [sessions, setSessions] = useState<ReadonlyArray<SessionSummary>>([]);
+  const [sessionsStatus, setSessionsStatus] = useState<SessionsStatus>('idle');
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [retryToken, setRetryToken] = useState<number>(0);
+  const [connectToken, setConnectToken] = useState<number>(0);
 
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>('t2');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [selectedAgentName, setSelectedAgentName] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
-  const [archivedTaskIds, setArchivedTaskIds] = useState<Set<string>>(() => new Set());
+  const [archivedKeys, setArchivedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [showArchived, setShowArchived] = useState<boolean>(false);
   const [focusNonce, setFocusNonce] = useState<number>(0);
 
-  const [liveState, dispatchLive] = useReducer(liveReducer, {
-    live: { snapshot: null, lastSeq: 0 },
-    errorMessage: null,
-    connectionState: 'demo',
-    offlineSince: null,
-  });
+  const [liveState, dispatchLive] = useReducer(liveReducer, INITIAL_LIVE_STATE);
 
   const activeScenario = useMemo(() => getDemoScenario(selectedScenarioId), [selectedScenarioId]);
   const frameCount = activeScenario.frames.length;
   const clampedFrameIndex = Math.max(0, Math.min(frameIndex, frameCount - 1));
-  const demoSnapshot = activeScenario.frames[clampedFrameIndex]!.snapshot;
+  const isLastFrame = clampedFrameIndex >= frameCount - 1;
 
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const consecutiveFailuresRef = useRef<number>(0);
-  const lastSeqRef = useRef<number>(0);
-
-  useEffect(() => {
-    lastSeqRef.current = liveState.live.lastSeq;
-  }, [liveState.live.lastSeq]);
-
-  // Initial health probe on mount: quietly detects live watcher without blocking Demo Replay.
-  useEffect(() => {
-    const controller = new AbortController();
-    let mounted = true;
-
-    async function probe() {
-      try {
-        const health = await fetchHealth(controller.signal);
-        if (!mounted) return;
-        setWatcherHealth(health);
-        setWatcherOffline(false);
-        const sessionList = await fetchSessions(controller.signal);
-        if (!mounted) return;
-        setSessions(sessionList.sessions);
-        if (sessionList.defaultSessionId) {
-          setSelectedSessionId(sessionList.defaultSessionId);
-        }
-      } catch (err) {
-        if (!mounted) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        setWatcherOffline(true);
-      } finally {
-        if (mounted) setIsInitialLoading(false);
-      }
-    }
-
-    void probe();
-    return () => {
-      mounted = false;
-      controller.abort();
-    };
+  // The session to connect to. A ref, so picking the default while connecting does not reconnect.
+  const sessionIdRef = useRef<string | null>(null);
+  const chooseSessionId = useCallback((sessionId: string | null) => {
+    sessionIdRef.current = sessionId;
+    setSelectedSessionId(sessionId);
   }, []);
 
-  // Playback timer for Demo Replay
+  const clearSelection = useCallback(() => {
+    setSelectedTaskId(null);
+    setSelectedAgentName(null);
+    setInspectorOpen(false);
+  }, []);
+
+  // The camera only moves when the nonce does. Whatever drops a selection has to come through here,
+  // or the colony stays zoomed in on a building that no longer matters.
+  const resetView = useCallback(() => {
+    clearSelection();
+    setFocusNonce((n) => n + 1);
+  }, [clearSelection]);
+
+  // Playback timer for Demo Replay. Stops on the last step so Play can offer to start over.
   useEffect(() => {
     if (mode !== 'demo' || !isPlaying) return;
-    const intervalMs = Math.max(450, Math.round(activeScenario.defaultDurationPerFrameMs / replaySpeed));
-    const timer = window.setInterval(() => {
-      setFrameIndexState((prev) => {
-        if (prev >= frameCount - 1) {
-          setIsPlaying(false);
-          return prev;
-        }
-        return prev + 1;
-      });
-    }, intervalMs);
+    const delayMs = Math.max(450, Math.round(activeScenario.defaultDurationPerFrameMs / replaySpeed));
+    const timer = window.setTimeout(() => {
+      setFrameIndexState(clampedFrameIndex + 1);
+      if (clampedFrameIndex + 1 >= frameCount - 1) setIsPlaying(false);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [mode, isPlaying, replaySpeed, clampedFrameIndex, frameCount, activeScenario]);
 
-    return () => window.clearInterval(timer);
-  }, [mode, isPlaying, replaySpeed, frameCount, activeScenario.defaultDurationPerFrameMs]);
-
-  // Live Watcher REST + SSE lifecycle with exponential reconnect backoff (1s -> 2s -> 4s -> 8s -> 15s cap)
+  // Live Watcher lifecycle: read the session, stream updates, and reconnect with backoff
+  // (1s -> 2s -> 4s -> 8s -> 15s cap).
   useEffect(() => {
-    if (mode !== 'live') {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-        eventSourceRef.current = null;
-      }
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      return;
-    }
+    if (mode !== 'live') return;
 
     let cancelled = false;
+    let failures = 0;
+    let stream: EventSource | null = null;
+    let reconnectTimer: number | undefined;
     const controller = new AbortController();
-    consecutiveFailuresRef.current = 0;
 
-    const closeStream = () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-        eventSourceRef.current = null;
-      }
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
+    const reconnectLater = () => {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = window.setTimeout(() => void connect(), getReconnectDelayMs(failures));
+      failures += 1;
     };
 
-    const connectSse = (sessionId: string | null) => {
-      if (cancelled) return;
-      closeStream();
+    const openStream = (sessionId: string | null, lastSeq: number) => {
+      if (typeof EventSource === 'undefined') return;
+      const source = new EventSource(buildEventsUrl(sessionId, lastSeq));
+      stream = source;
 
-      if (typeof EventSource === 'undefined') {
-        dispatchLive({ type: 'OFFLINE', message: 'EventSource is unavailable in this browser.' });
-        return;
-      }
-
-      const url = buildEventsUrl(sessionId, lastSeqRef.current);
-      const es = new EventSource(url);
-      eventSourceRef.current = es;
-
-      es.addEventListener('snapshot', (ev: Event) => {
+      const onMessage = (apply: (data: unknown) => boolean) => (ev: Event) => {
         if (cancelled) return;
-        const messageEvent = ev as MessageEvent<string>;
+        let isApplied = false;
         try {
-          const parsed = JSON.parse(messageEvent.data) as MissionControlSnapshot;
-          consecutiveFailuresRef.current = 0;
-          setWatcherOffline(false);
-          dispatchLive({ type: 'SNAPSHOT', snapshot: parsed });
+          isApplied = apply(JSON.parse((ev as MessageEvent<string>).data));
         } catch {
-          dispatchLive({ type: 'ERROR', message: 'Received malformed snapshot frame from watcher.' });
+          isApplied = false;
         }
-      });
+        if (isApplied) failures = 0;
+        else dispatchLive({ type: 'UNREADABLE' });
+      };
 
-      es.addEventListener('delta', (ev: Event) => {
+      source.addEventListener(
+        'snapshot',
+        onMessage((data) => {
+          if (!isValidSnapshot(data)) return false;
+          dispatchLive({ type: 'SNAPSHOT', snapshot: data });
+          return true;
+        }),
+      );
+      source.addEventListener(
+        'delta',
+        onMessage((data) => {
+          if (!isValidEvent(data)) return false;
+          dispatchLive({ type: 'DELTA', event: data });
+          return true;
+        }),
+      );
+      source.onerror = () => {
         if (cancelled) return;
-        const messageEvent = ev as MessageEvent<string>;
-        try {
-          const parsed = JSON.parse(messageEvent.data) as MissionEvent;
-          consecutiveFailuresRef.current = 0;
-          setWatcherOffline(false);
-          dispatchLive({ type: 'DELTA', event: parsed });
-        } catch {
-          dispatchLive({ type: 'ERROR', message: 'Received malformed delta event from watcher.' });
-        }
-      });
-
-      es.onerror = () => {
-        if (cancelled) return;
-        es.close();
-        eventSourceRef.current = null;
-        consecutiveFailuresRef.current += 1;
-
-        if (consecutiveFailuresRef.current >= 2) {
-          setWatcherOffline(true);
-          dispatchLive({
-            type: 'OFFLINE',
-            message: 'Watcher connection lost. Showing last valid snapshot.',
-          });
-        }
-
-        const delay = getReconnectDelayMs(consecutiveFailuresRef.current - 1);
-        reconnectTimerRef.current = window.setTimeout(() => {
-          connectSse(sessionId);
-        }, delay);
+        // Say nothing yet: a single drop often recovers. The next attempt finds out what is wrong.
+        source.close();
+        reconnectLater();
       };
     };
 
-    async function bootstrapLive() {
-      dispatchLive({ type: 'LOADING' });
+    async function connect() {
       try {
-        const [health, sessResp] = await Promise.all([
+        const [health, list] = await Promise.all([
           fetchHealth(controller.signal),
           fetchSessions(controller.signal),
         ]);
         if (cancelled) return;
         setWatcherHealth(health);
-        setWatcherOffline(false);
-        setSessions(sessResp.sessions);
+        setSessions(list.sessions);
+        setSessionsStatus('idle');
+        if (sessionIdRef.current === null) chooseSessionId(list.defaultSessionId);
 
-        const targetSessionId =
-          selectedSessionId && sessResp.sessions.some((s) => s.id === selectedSessionId)
-            ? selectedSessionId
-            : sessResp.defaultSessionId;
-
-        if (targetSessionId !== selectedSessionId) {
-          setSelectedSessionId(targetSessionId);
-        }
-
-        const snap = await fetchSnapshot(targetSessionId, controller.signal);
+        const sessionId = sessionIdRef.current;
+        const snapshot = await fetchSnapshot(sessionId, controller.signal);
         if (cancelled) return;
-        dispatchLive({ type: 'SNAPSHOT', snapshot: snap });
-        connectSse(targetSessionId);
+        dispatchLive({ type: 'SNAPSHOT', snapshot });
+        openStream(sessionId, getLastSeq(snapshot));
       } catch (err) {
-        if (cancelled) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        setWatcherOffline(true);
-        const msg =
-          err instanceof MissionApiError
-            ? err.message
-            : 'Unable to connect to local watcher at 127.0.0.1:4174.';
-        dispatchLive({ type: 'OFFLINE', message: msg });
+        if (cancelled || isAbort(err)) return;
+        const issue = toLiveIssue(err);
+        dispatchLive({ type: 'FAILED', issue });
+        // A missing session stays missing; the user has to choose another one.
+        if (issue.kind !== 'session-gone') reconnectLater();
       }
     }
 
-    void bootstrapLive();
+    dispatchLive({ type: 'LOADING' });
+    void connect();
 
     return () => {
       cancelled = true;
       controller.abort();
-      closeStream();
+      stream?.close();
+      window.clearTimeout(reconnectTimer);
     };
-  }, [mode, selectedSessionId, retryToken]);
+  }, [mode, connectToken, chooseSessionId]);
 
-  // Apply UI-local archived flags consistently over active snapshot
+  const refreshSessions = useCallback(async () => {
+    setSessionsStatus('loading');
+    try {
+      const list = await fetchSessions();
+      setSessions(list.sessions);
+      setSessionsStatus('idle');
+      if (sessionIdRef.current === null && list.defaultSessionId !== null) {
+        chooseSessionId(list.defaultSessionId);
+        setConnectToken((token) => token + 1);
+      }
+    } catch {
+      setSessionsStatus('error');
+    }
+  }, [chooseSessionId]);
+
+  // With nothing to watch, keep looking, so the first session shows up without a click.
+  const isWaitingForSession =
+    mode === 'live' && liveState.connectionState === 'live' && sessions.length === 0;
+  useEffect(() => {
+    if (!isWaitingForSession) return;
+    const timer = window.setInterval(() => void refreshSessions(), FIRST_SESSION_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [isWaitingForSession, refreshSessions]);
+
+  const hasData = mode === 'demo' || liveState.live.snapshot !== null;
   const baseSnapshot =
-    mode === 'live' && liveState.live.snapshot ? liveState.live.snapshot : demoSnapshot;
+    mode === 'demo'
+      ? activeScenario.frames[clampedFrameIndex]!.snapshot
+      : liveState.live.snapshot ?? EMPTY_LIVE_SNAPSHOT;
 
   const snapshot = useMemo<MissionControlSnapshot>(() => {
-    if (archivedTaskIds.size === 0) return baseSnapshot;
-    const tasks = baseSnapshot.tasks.map((t) =>
-      archivedTaskIds.has(t.id) ? { ...t, archived: true } : t,
+    const tasks = presentTasks(baseSnapshot.tasks, baseSnapshot.session.id, archivedKeys);
+    return { ...baseSnapshot, tasks, counts: computeTaskCounts(tasks) };
+  }, [baseSnapshot, archivedKeys]);
+
+  // A task that starts again leaves the archive for good, instead of vanishing when it next finishes.
+  useEffect(() => {
+    const sessionId = baseSnapshot.session.id;
+    const reopened = baseSnapshot.tasks
+      .filter((task) => !isFinished(task))
+      .map((task) => archiveKey(sessionId, task.id));
+    setArchivedKeys((prev) =>
+      reopened.some((key) => prev.has(key))
+        ? new Set([...prev].filter((key) => !reopened.includes(key)))
+        : prev,
     );
-    return { ...baseSnapshot, tasks };
-  }, [baseSnapshot, archivedTaskIds]);
+  }, [baseSnapshot]);
 
-  const selectedTask = useMemo(() => {
-    if (!selectedTaskId) return null;
-    return snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null;
-  }, [snapshot.tasks, selectedTaskId]);
+  const selectedTask = useMemo(
+    () => snapshot.tasks.find((task) => task.id === selectedTaskId) ?? null,
+    [snapshot.tasks, selectedTaskId],
+  );
+  const isSelectionGone = selectedTaskId !== null && selectedTask === null;
+  useEffect(() => {
+    if (isSelectionGone) resetView();
+  }, [isSelectionGone, resetView]);
 
-  const setMode = useCallback((nextMode: ModeSource) => {
-    setModeState(nextMode);
-    if (nextMode === 'live') {
+  const setMode = useCallback(
+    (nextMode: ModeSource) => {
+      setModeState(nextMode);
       setIsPlaying(false);
-    }
-  }, []);
+      resetView();
+    },
+    [resetView],
+  );
 
-  const selectScenario = useCallback((scenarioId: string) => {
-    setSelectedScenarioId(scenarioId);
-    setFrameIndexState(0);
-    setIsPlaying(false);
-    setArchivedTaskIds(new Set());
-    setSelectedTaskId(null);
-    setInspectorOpen(false);
-  }, []);
+  const selectScenario = useCallback(
+    (scenarioId: string) => {
+      setSelectedScenarioId(scenarioId);
+      setFrameIndexState(0);
+      setIsPlaying(false);
+      resetView();
+    },
+    [resetView],
+  );
 
-  const selectSession = useCallback((sessionId: string) => {
-    setSelectedSessionId(sessionId);
-    setSelectedTaskId(null);
-    setInspectorOpen(false);
-  }, []);
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      if (sessionId !== sessionIdRef.current) {
+        chooseSessionId(sessionId);
+        dispatchLive({ type: 'RESET' });
+        resetView();
+      }
+      setConnectToken((token) => token + 1);
+    },
+    [chooseSessionId, resetView],
+  );
 
   const setFrameIndex = useCallback(
     (index: number) => {
@@ -493,87 +570,71 @@ export function useMissionStore(): MissionStore {
     [frameCount],
   );
 
-  const togglePlay = useCallback(() => {
-    setIsPlaying((prev) => {
-      if (!prev && frameIndex >= frameCount - 1) {
-        setFrameIndexState(0);
-      }
-      return !prev;
-    });
-  }, [frameIndex, frameCount]);
-
   const restartReplay = useCallback(() => {
     setFrameIndexState(0);
     setIsPlaying(true);
-    setArchivedTaskIds(new Set());
   }, []);
 
+  const togglePlay = useCallback(() => {
+    if (isLastFrame) restartReplay();
+    else setIsPlaying((prev) => !prev);
+  }, [isLastFrame, restartReplay]);
+
   const selectTask = useCallback(
-    (taskId: string | null, opts?: { focus?: boolean; openInspector?: boolean }) => {
+    (taskId: string, opts?: { focus?: boolean; openInspector?: boolean }) => {
       setSelectedTaskId(taskId);
-      if (opts?.focus && taskId) {
-        setFocusNonce((n) => n + 1);
-      }
-      if (opts?.openInspector) {
-        setInspectorOpen(true);
-      }
-      if (taskId === null) {
-        setInspectorOpen(false);
-      }
+      setSelectedAgentName(null);
+      if (opts?.focus) setFocusNonce((n) => n + 1);
+      if (opts?.openInspector) setInspectorOpen(true);
     },
     [],
   );
 
-  const openInspector = useCallback(() => {
-    if (selectedTaskId) setInspectorOpen(true);
-  }, [selectedTaskId]);
+  const selectAgent = useCallback(
+    (agentName: string) => {
+      clearSelection();
+      setSelectedAgentName(agentName);
+    },
+    [clearSelection],
+  );
 
   const closeInspector = useCallback(() => {
     setInspectorOpen(false);
   }, []);
 
-  const toggleArchiveTask = useCallback((taskId: string) => {
-    setArchivedTaskIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(taskId)) next.delete(taskId);
-      else next.add(taskId);
-      return next;
-    });
-  }, []);
+  const activeSessionId = baseSnapshot.session.id;
+  const toggleArchiveTask = useCallback(
+    (taskId: string) => {
+      const key = archiveKey(activeSessionId, taskId);
+      setArchivedKeys((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(key)) next.add(key);
+        return next;
+      });
+    },
+    [activeSessionId],
+  );
 
   const toggleShowArchived = useCallback(() => {
     setShowArchived((prev) => !prev);
   }, []);
 
-  const dismissError = useCallback(() => {
-    dispatchLive({ type: 'CLEAR_ERROR' });
+  const dismissIssue = useCallback(() => {
+    dispatchLive({ type: 'DISMISS' });
   }, []);
 
   const retryLive = useCallback(() => {
-    setWatcherOffline(false);
-    setRetryToken((t) => t + 1);
-    if (mode !== 'live') setModeState('live');
-  }, [mode]);
-
-  const resetView = useCallback(() => {
-    setSelectedTaskId(null);
-    setInspectorOpen(false);
-    setFocusNonce((n) => n + 1);
+    setConnectToken((token) => token + 1);
   }, []);
-
-  const connectionState: ConnectionState =
-    mode === 'demo' ? 'demo' : liveState.connectionState;
 
   return {
     mode,
-    connectionState,
-    isInitialLoading,
-    errorMessage: mode === 'live' ? liveState.errorMessage : null,
-    lastUpdatedAt: snapshot.generatedAt,
-    offlineSince: liveState.offlineSince,
+    connectionState: mode === 'demo' ? 'demo' : liveState.connectionState,
+    hasData,
+    issue: mode === 'live' ? liveState.issue : null,
     watcherHealth,
-    watcherOffline,
     sessions,
+    sessionsStatus,
     selectedSessionId,
 
     scenarios: DEMO_SCENARIOS,
@@ -587,24 +648,25 @@ export function useMissionStore(): MissionStore {
     snapshot,
     selectedTaskId,
     selectedTask,
-    inspectorOpen,
-    archivedTaskIds,
+    selectedAgentName,
+    inspectorOpen: inspectorOpen && selectedTask !== null,
     showArchived,
     focusNonce,
 
     setMode,
     selectScenario,
     selectSession,
+    refreshSessions,
     setFrameIndex,
     togglePlay,
     setReplaySpeed,
     restartReplay,
     selectTask,
-    openInspector,
+    selectAgent,
     closeInspector,
     toggleArchiveTask,
     toggleShowArchived,
-    dismissError,
+    dismissIssue,
     retryLive,
     resetView,
   };

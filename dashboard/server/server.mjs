@@ -170,6 +170,18 @@ export function createMissionServer(options = {}) {
     return { ok: true, sessionId: rawId, explicit: true };
   }
 
+  /** Missed deltas when the client can resume, otherwise a full snapshot. */
+  function buildInitialFrames(sessionId, sinceSeq) {
+    if (sinceSeq !== null && sessionId) {
+      const resume = watcher.getEventsSince(sessionId, sinceSeq);
+      if (!resume.needsSnapshot) {
+        return resume.events.map((evt) => formatSseFrame({ id: evt.seq, event: 'delta', data: evt }));
+      }
+    }
+    const snap = watcher.getSnapshot(sessionId || undefined);
+    return snap ? [formatSseFrame({ id: snap.revision, event: 'snapshot', data: snap })] : null;
+  }
+
   async function handleRequest(req, res) {
     try {
       // 1. Strict DNS-rebinding Host header check
@@ -242,6 +254,13 @@ export function createMissionServer(options = {}) {
           return;
         }
 
+        // Built before the headers go out, so a failure can still be answered with an ApiError.
+        const initialFrames = buildInitialFrames(resolved.sessionId, sinceSeq);
+        if (!initialFrames) {
+          sendError(res, 404, 'NOT_FOUND', 'Snapshot not found.', false);
+          return;
+        }
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -253,24 +272,7 @@ export function createMissionServer(options = {}) {
           res.flushHeaders();
         }
 
-        let targetSessionId = resolved.sessionId || 'idle-roster';
-
-        const sendInitial = () => {
-          if (sinceSeq !== null && resolved.sessionId) {
-            const resume = watcher.getEventsSince(resolved.sessionId, sinceSeq);
-            if (!resume.needsSnapshot) {
-              for (const evt of resume.events) {
-                if (!safeWrite(res, formatSseFrame({ id: evt.seq, event: 'delta', data: evt }))) {
-                  return false;
-                }
-              }
-              return true;
-            }
-          }
-          const snap = watcher.getSnapshot(resolved.sessionId || undefined);
-          if (!snap) return false;
-          return safeWrite(res, formatSseFrame({ id: snap.revision, event: 'snapshot', data: snap }));
-        };
+        const targetSessionId = resolved.sessionId || 'idle-roster';
 
         const keepaliveTimer = setInterval(() => {
           if (!safeWrite(res, `: keepalive ${Date.now()}\n\n`)) {
@@ -306,7 +308,7 @@ export function createMissionServer(options = {}) {
         res.on('close', () => cleanup(false));
         res.on('error', () => cleanup(false));
 
-        if (!sendInitial()) {
+        if (!initialFrames.every((frame) => safeWrite(res, frame))) {
           cleanup(true);
         }
         return;
@@ -326,8 +328,24 @@ export function createMissionServer(options = {}) {
     }
   }
 
-  const server = http.createServer((req, res) => {
+  // Node would answer a missing Host header itself, with an empty body. handleRequest() answers it with an ApiError.
+  const server = http.createServer({ requireHostHeader: false }, (req, res) => {
     void handleRequest(req, res);
+  });
+
+  // Requests Node can't parse never reach handleRequest(), but still get an ApiError body.
+  server.on('clientError', (err, socket) => {
+    if (err?.code === 'ECONNRESET' || !socket.writable) {
+      socket.destroy();
+      return;
+    }
+    const payload = JSON.stringify({
+      error: { code: 'BAD_REQUEST', message: 'Malformed HTTP request.', retryable: false },
+    });
+    socket.end(
+      'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\n'
+      + `Content-Length: ${Buffer.byteLength(payload)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${payload}`,
+    );
   });
 
   function listen() {

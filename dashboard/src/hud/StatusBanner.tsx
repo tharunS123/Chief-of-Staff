@@ -1,142 +1,149 @@
-import { AlertTriangle, Info, PlaySquare, RefreshCw, WifiOff, X } from 'lucide-react';
-import { formatRelativeTime } from '../lib/palette';
-import type { ConnectionState } from '../lib/useMissionStore';
-import type { HealthResponse } from '../types/mission';
+import type { ReactNode } from 'react';
+import { AlertTriangle, HelpCircle, WifiOff } from 'lucide-react';
+import { shortAgentLabel } from '../lib/palette';
+import { getBannerText, getQuestionText, type HudBanner } from './missionStatus';
+import { PRIMARY_BUTTON, QUIET_BUTTON, RelativeTime } from './ui';
 
-interface StatusBannerProps {
-  mode: 'demo' | 'live';
-  connectionState: ConnectionState;
-  errorMessage: string | null;
-  offlineSince: string | null;
-  watcherHealth: HealthResponse | null;
-  taskCount: number;
-  onRetryLive: () => void;
-  onSwitchToDemo: () => void;
-  onDismissError: () => void;
+export interface BannerActions {
+  onRetry: () => void;
+  onOpenDemo: () => void;
+  onDismiss: () => void;
+  onChooseSession: () => void;
+  onOpenDetails: (taskId: string) => void;
+  onShowTasks: () => void;
 }
 
-export function StatusBanner({
-  mode,
-  connectionState,
-  errorMessage,
-  offlineSince,
-  watcherHealth,
-  taskCount,
-  onRetryLive,
-  onSwitchToDemo,
-  onDismissError,
-}: StatusBannerProps) {
-  const missingAllLogs =
-    mode === 'live' &&
-    watcherHealth !== null &&
-    watcherHealth.sources.antigravity === 'missing' &&
-    watcherHealth.sources.claude === 'missing';
+interface StatusBannerProps extends BannerActions {
+  banner: HudBanner;
+  /** 'inline' has room for 2 lines beside the buttons, 'side' stacks the buttons, 'phone' puts two buttons below. */
+  layout?: 'inline' | 'side' | 'phone';
+}
 
-  if (connectionState === 'offline') {
-    return (
-      <div
-        role="status"
-        className="pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-xl border border-amber-400/40 bg-[#1a1510]/90 px-3.5 py-2 text-xs text-amber-100 shadow-glass backdrop-blur-md"
-      >
-        <WifiOff className="h-4 w-4 shrink-0 text-amber-300" />
-        <div className="min-w-0 flex-1">
-          <span className="font-semibold text-amber-200">Offline / Stale</span>
-          <span className="mx-1.5 text-amber-400/60">·</span>
-          <span className="text-amber-100/90">
-            {errorMessage ?? 'Local watcher unreachable at 127.0.0.1:4174.'}
-            {offlineSince ? ` (since ${formatRelativeTime(offlineSince)})` : ''}
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={onRetryLive}
-          className="inline-flex items-center gap-1 rounded-lg border border-amber-300/35 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/30"
-        >
-          <RefreshCw className="h-3 w-3" />
-          Retry
-        </button>
-        <button
-          type="button"
-          onClick={onSwitchToDemo}
-          className="inline-flex items-center gap-1 rounded-lg bg-orange-500 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-orange-400"
-        >
-          <PlaySquare className="h-3 w-3" />
-          Demo Replay
-        </button>
-      </div>
-    );
+type Action = { label: string; onClick: () => void; isPrimary?: boolean };
+
+function getActions(banner: HudBanner, on: BannerActions): Action[] {
+  switch (banner.kind) {
+    case 'never-connected':
+      return [
+        { label: 'Try again', onClick: on.onRetry, isPrimary: true },
+        { label: 'Open Demo Replay', onClick: on.onOpenDemo },
+      ];
+    case 'connection-lost':
+      return [
+        { label: 'Reconnect now', onClick: on.onRetry, isPrimary: true },
+        { label: 'Open Demo Replay', onClick: on.onOpenDemo },
+      ];
+    case 'watcher-error':
+      return [
+        { label: 'Try again', onClick: on.onRetry, isPrimary: true },
+        ...(banner.canDismiss ? [{ label: 'Dismiss', onClick: on.onDismiss }] : []),
+      ];
+    case 'session-gone':
+      return [{ label: 'Choose session', onClick: on.onChooseSession, isPrimary: true }];
+    case 'unreadable-update':
+      return [{ label: 'Dismiss', onClick: on.onDismiss }];
+    case 'needs-you':
+      return [
+        {
+          label: 'Open details',
+          onClick: () => on.onOpenDetails(banner.task.id),
+          isPrimary: true,
+        },
+      ];
+    case 'needs-you-many':
+      return [{ label: 'Show tasks', onClick: on.onShowTasks, isPrimary: true }];
   }
+}
 
-  if (errorMessage) {
-    return (
-      <div
-        role="alert"
-        className="pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-xl border border-rose-400/40 bg-[#1e1217]/92 px-3.5 py-2 text-xs text-rose-100 shadow-glass backdrop-blur-md"
-      >
-        <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
-        <span className="min-w-0 flex-1">{errorMessage}</span>
-        <button
-          type="button"
-          onClick={onRetryLive}
-          className="inline-flex items-center gap-1 rounded-lg border border-rose-300/35 bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-100 transition hover:bg-rose-500/30"
-        >
-          <RefreshCw className="h-3 w-3" />
-          Retry
-        </button>
-        <button
-          type="button"
-          onClick={onDismissError}
-          aria-label="Dismiss error banner"
-          className="rounded-md p-1 text-rose-200/80 transition hover:bg-white/10 hover:text-white"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    );
+function getMessage(banner: HudBanner): ReactNode {
+  switch (banner.kind) {
+    case 'never-connected':
+      return (
+        <>
+          Can&apos;t reach Live Watcher. Run{' '}
+          <code className="rounded bg-hud-sunken px-1 font-mono text-[11px]">npm run start:server</code>{' '}
+          in the dashboard folder, then try again.
+        </>
+      );
+    case 'connection-lost':
+      return (
+        <>
+          Live Watcher disconnected. Showing data from <RelativeTime iso={banner.since} />.
+          Reconnecting…
+        </>
+      );
+    case 'needs-you':
+      return (
+        <>
+          <strong className="font-semibold text-amber-200">
+            {shortAgentLabel(banner.task.agentName)} needs you:
+          </strong>{' '}
+          {getQuestionText(banner.task)}
+        </>
+      );
+    default:
+      return getBannerText(banner);
   }
+}
 
-  if (missingAllLogs) {
-    return (
-      <div
-        role="status"
-        className="pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-xl border border-sky-400/30 bg-[#121a26]/88 px-3.5 py-2 text-xs text-sky-100 shadow-glass backdrop-blur-md"
+const ICONS: Record<HudBanner['kind'], typeof WifiOff> = {
+  'never-connected': WifiOff,
+  'connection-lost': WifiOff,
+  'watcher-error': AlertTriangle,
+  'session-gone': AlertTriangle,
+  'unreadable-update': AlertTriangle,
+  'needs-you': HelpCircle,
+  'needs-you-many': HelpCircle,
+};
+
+/** Changes are announced by the app's one live region, so this has no live role of its own. */
+export function StatusBanner({ banner, layout = 'inline', ...on }: StatusBannerProps) {
+  const actions = getActions(banner, on);
+  const isRed = banner.kind === 'watcher-error' || banner.kind === 'session-gone';
+  const Icon = ICONS[banner.kind];
+  const hasButtonsBelow = layout === 'phone' && actions.length > 1;
+  const isStacked = layout === 'side' && actions.length > 1;
+
+  return (
+    <section
+      aria-label="Status"
+      className={`flex rounded-xl border bg-hud-panel text-xs text-slate-100 shadow-panel ${
+        isRed ? 'border-rose-400/50' : 'border-amber-400/50'
+      } ${
+        layout === 'phone'
+          ? `max-h-[88px] ${hasButtonsBelow ? 'flex-col gap-1 px-3 py-1.5' : 'items-center gap-3 px-3 py-2'}`
+          : `max-h-16 items-center gap-3 ${isStacked ? 'px-3 py-1' : 'px-3.5 py-2'}`
+      }`}
+    >
+      {layout === 'inline' && (
+        <Icon
+          aria-hidden="true"
+          className={`h-4 w-4 shrink-0 ${isRed ? 'text-rose-300' : 'text-amber-300'}`}
+        />
+      )}
+      <p
+        title={banner.kind === 'needs-you' ? getQuestionText(banner.task) : undefined}
+        className={`min-w-0 flex-1 leading-4 ${
+          isStacked || (layout === 'phone' && !hasButtonsBelow) ? 'line-clamp-3' : 'line-clamp-2'
+        } ${isStacked ? 'text-[11px]' : ''}`}
       >
-        <Info className="h-4 w-4 shrink-0 text-sky-300" />
-        <span className="min-w-0 flex-1">
-          No local Antigravity or Claude Code logs found yet. Showing repo specialist roster.
-        </span>
-        <button
-          type="button"
-          onClick={onSwitchToDemo}
-          className="inline-flex items-center gap-1 rounded-lg bg-orange-500 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-orange-400"
-        >
-          <PlaySquare className="h-3 w-3" />
-          Demo Replay
-        </button>
+        {getMessage(banner)}
+      </p>
+      <div className={`flex shrink-0 gap-1.5 ${isStacked ? 'flex-col gap-1' : ''}`}>
+        {actions.map((action) => (
+          <button
+            key={action.label}
+            type="button"
+            data-focus-id={action.label === 'Open details' ? 'banner-open' : undefined}
+            onClick={action.onClick}
+            className={`${action.isPrimary ? PRIMARY_BUTTON : QUIET_BUTTON} whitespace-nowrap px-2.5 text-[11px] ${
+              isStacked ? 'h-[26px]' : 'h-7'
+            }`}
+          >
+            {action.label}
+          </button>
+        ))}
       </div>
-    );
-  }
-
-  if (mode === 'live' && taskCount === 0 && connectionState === 'live') {
-    return (
-      <div
-        role="status"
-        className="pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-xl border border-slate-500/35 bg-[#121822]/86 px-3.5 py-2 text-xs text-slate-200 shadow-glass backdrop-blur-md"
-      >
-        <Info className="h-4 w-4 shrink-0 text-slate-300" />
-        <span className="min-w-0 flex-1">
-          Waiting for tasks. Run <code className="rounded bg-white/10 px-1 py-0.5 font-mono text-[11px]">/chief-of-staff</code> in your session or explore Demo Replay.
-        </span>
-        <button
-          type="button"
-          onClick={onSwitchToDemo}
-          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-white/20"
-        >
-          Demo Replay
-        </button>
-      </div>
-    );
-  }
-
-  return null;
+    </section>
+  );
 }
